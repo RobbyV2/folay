@@ -1,0 +1,24 @@
+# Maintainer: RobbyV2 <https://github.com/RobbyV2/folay>
+
+pkgname=folay-bin
+pkgver=@PKGVER@
+pkgrel=1
+pkgdesc='Place files from other sources into a project without its git seeing them'
+arch=('x86_64' 'aarch64')
+url='https://github.com/RobbyV2/folay'
+license=('MIT')
+depends=('git>=2.27' 'glibc' 'gcc-libs')
+optdepends=('acl: set per-path ACLs')
+provides=("folay=${pkgver}")
+conflicts=('folay')
+options=('!strip' '!debug')
+
+source_x86_64=("https://github.com/RobbyV2/folay/releases/download/@VERSION@/folay-@VERSION@-x86_64-linux-gnu.tar.gz")
+sha256sums_x86_64=('@SHA256_LINUX_X64@')
+source_aarch64=("https://github.com/RobbyV2/folay/releases/download/@VERSION@/folay-@VERSION@-aarch64-linux-gnu.tar.gz")
+sha256sums_aarch64=('@SHA256_LINUX_ARM64@')
+
+package() {
+  install -Dm755 "${srcdir}/folay" "${pkgdir}/usr/bin/folay"
+  install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

@@ -1,0 +1,55 @@
+[package]
+name = "folay"
+version = "0.1.0"
+edition = "2024"
+description = "Place files from other sources into a project without its git seeing them"
+license = "MIT"
+publish = false
+autotests = false
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
+
+[dependencies]
+anyhow = "1"
+blake3 = { version = "1", features = ["pure"] }
+cap-fs-ext = "4"
+cap-std = "4"
+clap = { version = "4", features = ["derive"] }
+config = { version = "0.15", default-features = false, features = ["toml"] }
+ctrlc = "3"
+etcetera = "0.11"
+gix-url = "0.41"
+globset = "0.4"
+minijinja = "3"
+notify = "8"
+same-file = "1"
+similar = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+toml_edit = { version = "0.25", features = ["serde"] }
+
+[target.'cfg(unix)'.dependencies]
+uzers = "0.12"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+module_name_repetitions = "allow"
+single_match_else = "allow"
+unwrap_used = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

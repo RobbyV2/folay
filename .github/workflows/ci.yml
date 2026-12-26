@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Format, licences and scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: taplo,cargo-deny
+      - run: cargo fmt --check
+      - run: taplo fmt --check
+      - run: cargo deny --locked check
+      - uses: docker://rhysd/actionlint:1.7.12
+      - run: shellcheck packaging/*.sh
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+      - name: Enable the DVC and ACL integration tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends acl
+          pipx install dvc
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  oldest-git:
+    name: Test (git 2.27.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VERSION: 2.27.0
+      SHA256: 73ca9774d7fa226e1d87c1909401623f96dca6a044e583b9a762e84d7d1a73f9
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v5
+        id: git
+        with:
+          path: ~/oldest-git
+          key: git-${{ env.VERSION }}-${{ env.SHA256 }}
+      - if: steps.git.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO "https://mirrors.edge.kernel.org/pub/software/scm/git/git-$VERSION.tar.xz"
+          echo "$SHA256  git-$VERSION.tar.xz" | sha256sum --check
+          tar -xJf "git-$VERSION.tar.xz"
+          make -C "git-$VERSION" -j4 prefix="$HOME/oldest-git" CFLAGS="-O1 -std=gnu11 -w" \
+            NO_OPENSSL=1 NO_GETTEXT=1 NO_TCLTK=1 NO_EXPAT=1 NO_CURL=1 NO_PERL=1 NO_PYTHON=1 install
+      - run: |
+          export PATH="$HOME/oldest-git/bin:$PATH"
+          test "$(git --version)" = "git version $VERSION"
+          cargo test --locked
+
+  packages:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/packages.yml
+
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [lint, test, oldest-git, packages]
+    if: always()
+    steps:
+      - name: Verify all required jobs passed
+        run: |
+          test "${{ needs.lint.result }}" = "success"
+          test "${{ needs.test.result }}" = "success"
+          test "${{ needs.oldest-git.result }}" = "success"
+          test "${{ needs.packages.result }}" = "${{ github.event_name == 'push' && 'success' || 'skipped' }}"

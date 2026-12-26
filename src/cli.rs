@@ -1,0 +1,289 @@
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use crate::auto::{HookEvent, ServiceAction};
+use crate::env::EnvFormat;
+
+/// Place files from other sources into a project without its git seeing them
+#[derive(Parser)]
+#[command(
+    version,
+    arg_required_else_help = true,
+    after_long_help = "Examples:
+  folay clone ~/overlays --dir '{{ owner }}/{{ project }}'
+  folay add NOTES.md notes
+  folay status notes
+  folay --dry-run push
+  folay push
+
+A new layer goes below your top layer. Use --top to make it the default for edits.
+Review settings from other sources with 'folay accept'."
+)]
+pub struct Cli {
+    /// Work in the project of this folder
+    #[arg(short = 'C', value_name = "FOLDER", default_value = ".")]
+    pub folder: PathBuf,
+
+    /// Say what would happen and change nothing
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
+
+    /// Set a value for this run
+    #[arg(short = 'c', value_name = "KEY=VALUE")]
+    pub set: Vec<String>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    #[command(flatten)]
+    Overlay(Overlay),
+
+    /// Started by git, for paths in .git/info/attributes
+    #[command(hide = true)]
+    Filter { side: Side, path: String },
+
+    /// Started by a git hook for automatic pull and push
+    #[command(hide = true)]
+    Hook {
+        event: HookEvent,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Watch projects for edits and intervals, saving edits locally and syncing configured layers
+    Watch {
+        /// Projects or folders to watch. Defaults to `projects` in user config, or the current project
+        paths: Vec<PathBuf>,
+
+        /// Wait time after a file change before saving, in milliseconds
+        #[arg(long, hide = true, default_value_t = 1000)]
+        debounce_ms: u64,
+    },
+
+    /// Register `folay watch` with the operating system for the current user
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+
+    /// Docker Compose provider protocol (`provider: { type: folay }`)
+    #[command(hide = true)]
+    Compose {
+        #[arg(long = "project-name", global = true)]
+        project_name: Option<String>,
+
+        #[command(subcommand)]
+        action: ComposeAction,
+    },
+
+    /// `SecretSpec` `secretspec.provider/1` stdio JSON-RPC protocol
+    #[command(hide = true)]
+    Secretspec,
+}
+
+#[derive(Subcommand)]
+pub enum ComposeAction {
+    Metadata,
+    Up {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    Down {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+}
+
+/// Commands that work with the layers.
+#[derive(Subcommand)]
+pub enum Overlay {
+    /// Show layers and changes, or explain how specific paths are placed
+    Status {
+        /// Limit the report to these files or folders and show their edit destinations
+        paths: Vec<PathBuf>,
+
+        /// Show every path, including unchanged ones
+        #[arg(short, long)]
+        verbose: bool,
+
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Use a Git repository, existing checkout or plain folder in this project
+    Clone(CloneArgs),
+
+    /// Make files or folders part of the overlay
+    Add {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+
+        /// The layer to put them in. The top one if not named
+        #[arg(long, value_name = "LAYER")]
+        to: Option<String>,
+
+        /// Generate or fetch these paths through a configured provider
+        #[arg(long, value_name = "PROVIDER")]
+        from: Option<String>,
+    },
+
+    /// Take paths, or a layer, out of the overlay
+    Rm {
+        #[arg(required_unless_present = "layer")]
+        paths: Vec<PathBuf>,
+
+        /// Leave the files as ordinary ones
+        #[arg(long)]
+        keep: bool,
+
+        /// Stop using this layer
+        #[arg(long, conflicts_with_all = ["paths", "keep"])]
+        layer: Option<String>,
+    },
+
+    /// Update the layers, then the project folder
+    Pull {
+        /// Only these layers
+        layers: Vec<String>,
+    },
+
+    /// Send edits to their layers
+    Push {
+        /// Only these layers
+        layers: Vec<String>,
+
+        /// The message of the commit
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+
+    /// Run git on a layer
+    Git {
+        /// The top layer if not named
+        #[arg(short, long)]
+        layer: Option<String>,
+
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Print a path's content without placing it
+    Get {
+        path: PathBuf,
+
+        /// Read directly from a layer, even if another layer hides the file
+        #[arg(short, long)]
+        layer: Option<String>,
+
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print the resolved `[env]` values
+    Env {
+        /// Output format: sh, fish, pwsh, dotenv or json
+        #[arg(long = "as", value_enum, default_value_t = EnvFormat::Sh)]
+        format: EnvFormat,
+
+        /// Same as `--as json`
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Review settings that came from elsewhere and put them into effect
+    Accept {
+        /// Only those of this layer
+        layer: Option<String>,
+
+        /// Accept without asking
+        #[arg(long)]
+        yes: bool,
+    },
+
+    /// Show or change settings
+    ///
+    /// Changes go to the top layer by default. Use --to local to keep them in this project.
+    /// Run with --origin to see where each setting comes from.
+    #[command(after_long_help = r#"Examples:
+  folay config --origin
+  folay config --to local 'paths."notes/"' '["team"]'
+  folay config --to local --unset 'paths."notes/"'
+  folay config --to local layer.mine.pull '["checkout", "15m"]'"#)]
+    Config(ConfigArgs),
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Side {
+    /// From the project folder to git
+    Clean,
+    /// From git to the project folder
+    Smudge,
+}
+
+#[derive(Args)]
+pub struct CloneArgs {
+    /// A git address, or the path of a repository or folder
+    pub source: String,
+
+    /// What to call the layer. The last part of the source if not given
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Branch, tag or commit
+    #[arg(long)]
+    pub r#ref: Option<String>,
+
+    /// The folder in the source that belongs to this project, for example "{{ owner }}/{{ project }}"
+    #[arg(long)]
+    pub dir: Option<String>,
+
+    /// inplace, symlink, hardlink or copy
+    #[arg(long)]
+    pub place: Option<String>,
+
+    /// ask or auto: what to do with settings the layer brings along
+    #[arg(long)]
+    pub accept: Option<String>,
+
+    /// Put it above the other layers, so that edits go to it
+    #[arg(long)]
+    pub top: bool,
+
+    /// Where to write this: local, user or a layer
+    #[arg(long, value_name = "PLACE")]
+    pub to: Option<String>,
+}
+
+#[derive(Args)]
+pub struct ConfigArgs {
+    /// For example `layer.mine.place` or `paths."NOTES.md"`
+    pub key: Option<String>,
+
+    /// The new value, in TOML or as plain text
+    #[arg(requires = "key", group = "change")]
+    pub value: Option<String>,
+
+    /// Remove this setting from one place, revealing any inherited value
+    #[arg(long, requires = "key", group = "change")]
+    pub unset: bool,
+
+    /// Where to write it: local, user or a layer. The top layer if not named
+    #[arg(long, value_name = "PLACE", requires = "change")]
+    pub to: Option<String>,
+
+    /// Show where each value comes from
+    #[arg(long, conflicts_with = "change")]
+    pub origin: bool,
+
+    /// Print the merged configuration as JSON
+    #[arg(long, conflicts_with_all = ["key", "origin"])]
+    pub json: bool,
+}

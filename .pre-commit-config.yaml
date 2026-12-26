@@ -1,0 +1,35 @@
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-added-large-files
+      - id: check-case-conflict
+      - id: check-merge-conflict
+      - id: check-yaml
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+
+  - repo: https://github.com/python-jsonschema/check-jsonschema
+    rev: 0.40.0
+    hooks:
+      - id: check-github-workflows
+
+  - repo: local
+    hooks:
+      - id: lint
+        name: just lint
+        entry: just lint
+        language: system
+        types_or: [rust, toml]
+        pass_filenames: false
+      - id: test
+        name: just test
+        entry: just test
+        language: system
+        types_or: [rust, toml]
+        pass_filenames: false
+        stages: [pre-push]

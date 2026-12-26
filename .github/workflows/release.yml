@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+      - "[0-9]+.[0-9]+.[0-9]+-*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Find the tested packages for this commit
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.ci.outputs.version }}
+      run: ${{ steps.ci.outputs.run }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          ver="$(cargo metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "folay").version')"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$ver" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $ver"
+            exit 1
+          fi
+          run="$(gh run list --workflow ci.yml --branch main --event push --commit "$commit" \
+            --limit 1 --json databaseId,conclusion --jq '.[0] | select(.conclusion == "success") | .databaseId')"
+          if [[ -z "$run" ]]; then
+            echo "::error::Wait for main CI to pass at $commit, then rerun this workflow."
+            exit 1
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish verified packages
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify.outputs.run }}
+          name: folay-${{ needs.verify.outputs.version }}
+          path: dist
+      - name: Check release contents
+        working-directory: dist
+        run: sha256sum --check --strict SHA256SUMS.txt
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == branch ]] && ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" --silent; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA"
+          fi
+          target="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$VERSION" --jq .sha)"
+          test "$target" = "$(git rev-parse HEAD)"
+          sed -n '/^## Install$/,/^## Usage$/ { /^## Usage$/d; p; }' README.md |
+            sed "s|releases/latest/download|releases/download/$VERSION|g" > "$RUNNER_TEMP/notes"
+          extra=()
+          if [[ "$VERSION" == *-* ]]; then extra+=(--prerelease); fi
+          gh release create "$VERSION" dist/* --verify-tag --title "folay $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes" "${extra[@]}"

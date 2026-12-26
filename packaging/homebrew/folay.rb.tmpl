@@ -1,0 +1,38 @@
+class Folay < Formula
+  desc "Place files from other sources into a project without its git seeing them"
+  homepage "https://github.com/RobbyV2/folay"
+  version "@VERSION@"
+  license "MIT"
+
+  depends_on "git"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/RobbyV2/folay/releases/download/@VERSION@/folay-@VERSION@-aarch64-darwin.tar.gz"
+      sha256 "@SHA256_DARWIN_ARM64@"
+    end
+    on_intel do
+      url "https://github.com/RobbyV2/folay/releases/download/@VERSION@/folay-@VERSION@-x86_64-darwin.tar.gz"
+      sha256 "@SHA256_DARWIN_X64@"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/RobbyV2/folay/releases/download/@VERSION@/folay-@VERSION@-aarch64-linux-gnu.tar.gz"
+      sha256 "@SHA256_LINUX_ARM64@"
+    end
+    on_intel do
+      url "https://github.com/RobbyV2/folay/releases/download/@VERSION@/folay-@VERSION@-x86_64-linux-gnu.tar.gz"
+      sha256 "@SHA256_LINUX_X64@"
+    end
+  end
+
+  def install
+    bin.install "folay"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/folay --version")
+  end
+end

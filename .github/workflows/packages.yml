@@ -1,0 +1,229 @@
+name: Packages
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: meta
+        run: |
+          ver="$(cargo metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "folay").version')"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - name: Include dependency licences with every binary distribution
+        run: |
+          set -euo pipefail
+          python3 -c 'import json, tomllib; print("accepted =", json.dumps(tomllib.load(open("deny.toml", "rb"))["licenses"]["allow"]))' > "$RUNNER_TEMP/about.toml"
+          cargo about generate --locked --fail --config "$RUNNER_TEMP/about.toml" --format json |
+            jq -er '.licenses[] | select(.used_by | any(.crate.name != "folay")) |
+              "", (.used_by | map(.crate.name + " " + .crate.version) | join(", ")), "", .text' >> LICENSE
+      - uses: actions/upload-artifact@v6
+        with:
+          name: licences
+          path: LICENSE
+          if-no-files-found: error
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            deb: amd64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            deb: arm64
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            cross: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            cross: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: licences
+      - name: Install musl toolchain
+        if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package and verify Unix binaries
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          DEB_ARCH: ${{ matrix.deb }}
+          CROSS: ${{ matrix.cross }}
+        run: |
+          set -euo pipefail
+          asset="${TARGET/-unknown-/-}"
+          asset="${asset/-apple-/-}"
+          bin="target/$TARGET/release/folay"
+          archive="dist/folay-$VERSION-$asset.tar.gz"
+          mkdir -p dist stage
+          cp "$bin" LICENSE README.md stage/
+          COPYFILE_DISABLE=1 tar -C stage -czf "$archive" folay LICENSE README.md
+          if [[ "$CROSS" != true ]]; then
+            tar -xzf "$archive" -C "$RUNNER_TEMP"
+            test "$("$RUNNER_TEMP/folay" --version)" = "folay $VERSION"
+          fi
+          if [[ -n "$DEB_ARCH" ]]; then
+            deb="dist/folay_${VERSION}_$DEB_ARCH.deb"
+            bash packaging/deb.sh "$VERSION" "$DEB_ARCH" "$bin" "$deb"
+            dpkg-deb -x "$deb" "$RUNNER_TEMP/deb"
+            test "$("$RUNNER_TEMP/deb/usr/bin/folay" --version)" = "folay $VERSION"
+          fi
+      - name: Try the shell installer against the local archive
+        if: endsWith(matrix.target, '-musl') || matrix.target == 'aarch64-apple-darwin'
+        shell: sh
+        run: |
+          set -eu
+          (cd dist && shasum -a 256 ./*.tar.gz | sed 's|  \./|  |' > SHA256SUMS.txt)
+          export FOLAY_VERSION="$VERSION"
+          export FOLAY_INSTALL_DIR="$RUNNER_TEMP/installed"
+          curl() { cp "dist/${2##*/}" "$4"; }
+          . ./packaging/install.sh
+          test "$("$FOLAY_INSTALL_DIR/folay" --version)" = "folay $VERSION"
+          cmp "$FOLAY_INSTALL_DIR/folay.LICENSE" LICENSE
+      - name: Package and verify Windows binaries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $arch = $env:TARGET.Split('-')[0]
+          $bin = "target\$env:TARGET\release\folay.exe"
+          $archive = "dist\folay-$env:VERSION-$arch-windows.zip"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path $bin, LICENSE, README.md -DestinationPath $archive
+          if ($arch -eq "x86_64") {
+            Expand-Archive -Path $archive -DestinationPath "$env:RUNNER_TEMP\unpacked"
+            $out = & "$env:RUNNER_TEMP\unpacked\folay.exe" --version
+            if ($out -ne "folay $env:VERSION") { throw "Unexpected version output: $out" }
+            $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+            if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+            if (-not (Test-Path $iscc)) { choco install innosetup --yes --no-progress }
+            & $iscc "/DMyAppVersion=$env:VERSION" "/DMyBinaryPath=$(Resolve-Path $bin)" "/DMyOutputDir=$(Resolve-Path dist)" packaging\windows\folay.iss
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          }
+      - name: Try the Windows installers against the local archive
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: powershell
+        run: |
+          $zip = Get-Item dist\*.zip
+          "$((Get-FileHash -LiteralPath $zip.FullName).Hash)  $($zip.Name)" | Set-Content dist\SHA256SUMS.txt -Encoding Ascii
+          function Invoke-WebRequest([switch]$UseBasicParsing, [uri]$Uri, $OutFile) {
+            Copy-Item "dist\$($Uri.Segments[-1])" $OutFile
+          }
+          $env:FOLAY_VERSION = $env:VERSION
+          $env:FOLAY_INSTALL_DIR = "$env:RUNNER_TEMP\installed"
+          & .\packaging\install.ps1
+          if ((Get-FileHash "$env:FOLAY_INSTALL_DIR\folay.LICENSE").Hash -ne (Get-FileHash LICENSE).Hash) {
+            throw "Missing or incorrect licence"
+          }
+          Remove-Item dist\SHA256SUMS.txt
+          $setup = Get-Item dist\*-setup.exe
+          $argsList = '/VERYSILENT /NORESTART /TASKS="!addtopath" /DIR="' + $env:RUNNER_TEMP + '\setup"'
+          $result = Start-Process $setup.FullName -ArgumentList $argsList -Wait -PassThru
+          if ($result.ExitCode) { throw "Setup failed with exit code $($result.ExitCode)" }
+          foreach ($dir in 'installed','setup') {
+            $out = & "$env:RUNNER_TEMP\$dir\folay.exe" --version
+            if ($out -ne "folay $env:VERSION") { throw "Unexpected version output: $out" }
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            dist/*
+            !dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+
+  arch:
+    name: Build Arch Linux package
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: dist-*-linux-gnu
+          path: pkgbuild
+          merge-multiple: true
+      - name: Build and install pacman package
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed git
+          mkdir out
+          bash packaging/arch.sh "$VERSION" pkgbuild
+          useradd --create-home builder
+          chown -R builder:builder pkgbuild
+          su builder -c "cd pkgbuild && makepkg --printsrcinfo" > out/SRCINFO
+          su builder -c "cd pkgbuild && makepkg --nodeps --force"
+          cp pkgbuild/PKGBUILD pkgbuild/*.pkg.tar.zst out/
+          pacman -U --noconfirm out/*.pkg.tar.zst
+          test "$(folay --version)" = "folay $VERSION"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist-arch
+          path: out/*
+          if-no-files-found: error
+          compression-level: 0
+
+  bundle:
+    name: Verify release assets
+    needs: [version, arch]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - run: bash packaging/bundle.sh "${{ needs.version.outputs.version }}" dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: folay-${{ needs.version.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0

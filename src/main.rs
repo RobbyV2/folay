@@ -1,0 +1,175 @@
+mod access;
+mod auto;
+mod cli;
+mod commands;
+mod config;
+mod edits;
+mod env;
+mod files;
+mod git;
+mod hide;
+mod path;
+mod place;
+mod plan;
+mod project;
+mod session;
+mod source;
+mod state;
+mod status;
+mod template;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Result, bail, ensure};
+use clap::Parser;
+
+use cli::{Cli, Command, ConfigArgs, Overlay};
+use config::{LayerName, Loaded, Places};
+use env::EnvFormat;
+use git::Git;
+use path::RelPath;
+use project::Project;
+use session::Session;
+
+fn main() -> ExitCode {
+    match run(&Cli::parse()) {
+        Ok(code) => code,
+        Err(error) => {
+            if error.chain().any(|e| {
+                e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+            }) {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("folay: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: &Cli) -> Result<ExitCode> {
+    match &cli.command {
+        Command::Filter { side, path } => {
+            let git = Git::find()?;
+            hide::filter(&git, &Project::find(&git, &cli.folder)?, *side, path)?;
+        }
+        Command::Hook { event, args } => auto::run_hook(cli, *event, args)?,
+        Command::Watch { paths, debounce_ms } => auto::watch(cli, paths, *debounce_ms)?,
+        Command::Service { action } => auto::service(cli, action)?,
+        Command::Compose { action, .. } => env::compose(cli, action)?,
+        Command::Secretspec => env::secretspec(cli)?,
+        Command::Overlay(Overlay::Config(args @ ConfigArgs { value: None, unset: false, .. })) => show(cli, args)?,
+        Command::Overlay(command) => return work(cli, command),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn work(cli: &Cli, command: &Overlay) -> Result<ExitCode> {
+    let mut session = Session::open(cli)?;
+    let mut code = ExitCode::SUCCESS;
+    match command {
+        Overlay::Status { paths, verbose, json } => {
+            let selected = relative(&session, cli, paths)?;
+            let status = session.status(&selected)?;
+            let text = if *json {
+                serde_json::to_string(&status)? + "\n"
+            } else if *verbose || !selected.is_empty() {
+                format!("{status:#}")
+            } else {
+                status.to_string()
+            };
+            std::io::stdout().write_all(text.as_bytes())?;
+            return Ok(code);
+        }
+        Overlay::Clone(args) => session.clone_layer(&cli.folder, args)?,
+        Overlay::Add { paths, to, from } => {
+            let layer = to.as_deref().map(LayerName::parse).transpose()?;
+            session.add(&relative(&session, cli, paths)?, layer.as_ref(), from.as_deref())?;
+        }
+        Overlay::Rm { layer: Some(layer), .. } => session.rm_layer(&LayerName::parse(layer)?)?,
+        Overlay::Rm { paths, keep, .. } => session.rm(&relative(&session, cli, paths)?, *keep)?,
+        Overlay::Pull { layers } => session.pull(&names(layers)?)?,
+        Overlay::Push { layers, message } => session.push(&names(layers)?, message.as_deref())?,
+        Overlay::Git { layer, args } => {
+            let status = session.git(&cli.folder, layer.as_deref(), args)?;
+            code = ExitCode::from(status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1));
+        }
+        Overlay::Get { path, layer, json } => {
+            let rel = session.path(&cli.folder, path)?;
+            let layer = layer.as_deref().map(LayerName::parse).transpose()?;
+            let bytes = env::get_path_bytes(&session, &rel, layer.as_ref())?;
+            let mut out = std::io::stdout();
+            if *json {
+                let text = String::from_utf8(bytes)?;
+                let result = match layer {
+                    Some(layer) => serde_json::json!({ "path": rel, "content": text, "layer": layer }),
+                    None => serde_json::json!({ "path": rel, "content": text }),
+                };
+                writeln!(out, "{result}")?;
+            } else {
+                out.write_all(&bytes)?;
+            }
+            return Ok(code);
+        }
+        Overlay::Env { format, json } => {
+            let values = env::resolve(&session)?;
+            let format = if *json { EnvFormat::Json } else { *format };
+            std::io::stdout().write_all(env::format(&values, format)?.as_bytes())?;
+            return Ok(code);
+        }
+        Overlay::Accept { layer, yes } => session.accept(layer.as_deref(), *yes)?,
+        Overlay::Config(ConfigArgs { key, value, to, .. }) => {
+            let to = session.location(to.as_deref())?;
+            session.set(&to, &[(key.as_deref().unwrap_or_default(), value.as_deref())])?;
+        }
+    }
+    session.settle()?;
+    let troubles = session.troubles();
+    ensure!(troubles.is_empty(), "{}", troubles.join("\n"));
+    Ok(code)
+}
+
+fn names(layers: &[String]) -> Result<Vec<LayerName>> {
+    layers.iter().map(|layer| LayerName::parse(layer)).collect()
+}
+
+fn relative(session: &Session, cli: &Cli, paths: &[PathBuf]) -> Result<Vec<RelPath>> {
+    paths.iter().map(|path| session.path(&cli.folder, path)).collect()
+}
+
+fn show(cli: &Cli, args: &ConfigArgs) -> Result<()> {
+    // Open a session first when possible so local edits to root `folay.toml` are saved and accepted before reading.
+    let loaded = match Session::open(cli) {
+        Ok(session) => session.config,
+        Err(_) => {
+            let places = Places::of(&Project::find(&Git::find()?, &cli.folder)?)?;
+            Loaded::new(&places, &cli.set)?
+        }
+    };
+    let mut out = std::io::stdout().lock();
+    if args.json {
+        writeln!(out, "{}", loaded.json()?)?;
+        return Ok(());
+    }
+    let key = args.key.as_deref().map(config::normal_key).transpose()?;
+    let mut found = false;
+    for setting in loaded.settings()? {
+        let below = |key: &String| setting.key.strip_prefix(key).is_some_and(|rest| rest.starts_with('.'));
+        let exact = key.as_ref() == Some(&setting.key);
+        if !exact && !key.as_ref().is_none_or(below) {
+            continue;
+        }
+        found = true;
+        match (&setting.value, args.origin) {
+            (serde_json::Value::String(text), false) if exact => writeln!(out, "{text}")?,
+            (value, false) if exact => writeln!(out, "{value}")?,
+            (value, false) => writeln!(out, "{} = {value}", setting.key)?,
+            (value, true) => writeln!(out, "{} = {value}  # {}", setting.key, setting.from)?,
+        }
+    }
+    match key {
+        Some(key) if !found => bail!("{key} is not set"),
+        _ => Ok(()),
+    }
+}

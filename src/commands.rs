@@ -1,0 +1,987 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+
+use anyhow::{Context, Result, bail, ensure};
+use similar::TextDiff;
+
+use crate::cli::CloneArgs;
+use crate::config::{self, Conflict, LayerName, Location, Refused, Rule};
+use crate::edits::{clash_text, is_marked};
+use crate::files::{self, Content};
+use crate::path::{Pattern, RelPath};
+use crate::plan::{CONFIG, Entry, Generator};
+use crate::session::Session;
+use crate::source::{self, PullMode, PullOutcome, Pushed, command};
+use crate::state::{Base, Edit, Edited, OverrideBase, Placed};
+
+impl Session {
+    /// Changes settings and puts them into effect. If a layer cannot be used with them, the previous settings stay.
+    pub fn set(&mut self, to: &Location, settings: &[(&str, Option<&str>)]) -> Result<()> {
+        self.change_settings(to, settings, None)
+    }
+
+    fn change_settings(
+        &mut self,
+        to: &Location,
+        settings: &[(&str, Option<&str>)],
+        registering: Option<&LayerName>,
+    ) -> Result<()> {
+        let change = |text: &str| {
+            settings.iter().try_fold(text.to_owned(), |text, (key, value)| config::edited(&text, key, *value))
+        };
+        let text = self.settings_text(to)?;
+        let new = change(&text)?;
+        match to {
+            Location::Local => self.places.stage(self.places.local(), new)?,
+            Location::User => self.places.stage(self.places.user(), new)?,
+            Location::Layer(layer) => {
+                // What was offered and not reviewed stays an offer.
+                config::parse::<Refused>(&new)?;
+                let accepted = self.places.accepted_text(Some(layer))?;
+                self.places.accept(Some(layer), &change(&accepted)?)?;
+                self.write_layer_settings(layer, &new)?;
+            }
+        }
+        let result = self.load_settings(registering);
+        if result.is_err() {
+            self.places.discard_pending();
+            if let Location::Layer(layer) = to {
+                self.write_layer_settings(layer, &text)?;
+            }
+            self.load()?;
+        }
+        result
+    }
+
+    fn write_layer_settings(&mut self, name: &LayerName, text: &str) -> Result<()> {
+        let path = RelPath::parse(CONFIG)?;
+        let layer = self.layer(name)?;
+        let (holder, own) = (layer.holder.clone(), layer.source.read(&path).ok().flatten());
+        let is_own = own.as_ref().map_or(text.is_empty(), |own| *own == Content::text(text));
+        if is_own {
+            self.state.forget(&holder, &path)
+        } else {
+            self.state.save(&holder, &path, &Content::text(text), Base::of(own))
+        }
+    }
+
+    fn settings_text(&self, at: &Location) -> Result<String> {
+        match at {
+            Location::Local => self.places.text(&self.places.local()),
+            Location::User => self.places.text(&self.places.user()),
+            Location::Layer(layer) => self.settings_of(layer),
+        }
+    }
+
+    /// Where settings go: the named place or the top layer, and this machine if there is no layer.
+    pub fn location(&self, named: Option<&str>) -> Result<Location> {
+        match (named, self.config.order.last()) {
+            (Some(name), _) => {
+                let location = Location::parse(name)?;
+                if let Location::Layer(layer) = &location {
+                    self.layer(layer)?;
+                }
+                Ok(location)
+            }
+            (None, Some(top)) => Ok(Location::Layer(top.clone())),
+            (None, None) => Ok(Location::Local),
+        }
+    }
+
+    /// The source is opened first. If that fails, no settings are written.
+    pub fn clone_layer(&mut self, folder: &Path, args: &CloneArgs) -> Result<()> {
+        let name = match &args.name {
+            Some(name) => LayerName::parse(name)?,
+            None => LayerName::parse(&name_of(&args.source)).context("name the layer with --name")?,
+        };
+        let known = self.config.config.layer.get(&name);
+        let taken = known.is_some_and(|layer| layer.from.is_some()) || self.config.order.contains(&name);
+        ensure!(!taken, "there is a layer {name} already, choose another name with --name");
+        let from = if source::is_url(&args.source) { args.source.clone() } else { portable(folder, &args.source)? };
+        let values = [
+            ("from", Some(&from)),
+            ("ref", args.r#ref.as_ref()),
+            ("dir", args.dir.as_ref()),
+            ("place", args.place.as_ref()),
+        ];
+        let mut definition = Vec::new();
+        for (key, value) in values {
+            if let Some(value) = value {
+                definition.push((format!("layer.{name}.{key}"), config::quoted_value(value)));
+            }
+        }
+        // A layer on top is the user's, and what is below it may be shared with others who have no use for it.
+        let named = if args.top && args.to.is_none() { Some("local") } else { args.to.as_deref() };
+        let to = self.location(named)?;
+        let include = |mut stack: Vec<LayerName>| {
+            let place = if args.top { stack.len() } else { stack.len().saturating_sub(1) };
+            stack.insert(place, name.clone());
+            list(&stack)
+        };
+        definition.push(("stack".to_owned(), include(self.stack_at(&to)?)));
+        if let Some(accept) = &args.accept {
+            let key = format!("layer.{name}.accept");
+            let value = config::quoted_value(accept);
+            if matches!(to, Location::Layer(_)) {
+                self.stage_local(&key, &value)?;
+            } else {
+                definition.push((key, value));
+            }
+        }
+        // A project-local stack overrides the one in the user file, so update both in the same change.
+        if to == Location::User && self.places.has_project_stack()? {
+            self.stage_local("stack", &include(self.config.root.clone()))?;
+        }
+        let settings: Vec<_> = definition.iter().map(|(key, value)| (key.as_str(), Some(value.as_str()))).collect();
+        self.change_settings(&to, &settings, Some(&name))?;
+        // A new private clone fetched while opening. A checkout the user already has may be behind.
+        if self.layer(&name)?.source.history().is_some_and(|h| h.owned_path().is_none()) {
+            self.pull(&[name])?;
+        }
+        Ok(())
+    }
+
+    fn stage_local(&mut self, key: &str, value: &str) -> Result<()> {
+        let local = self.settings_text(&Location::Local)?;
+        self.places.stage(self.places.local(), config::edited(&local, key, Some(value))?)
+    }
+
+    /// The stack a place has or, if it has none, the one it would replace. User config never inherits project-local layers.
+    fn stack_at(&self, at: &Location) -> Result<Vec<LayerName>> {
+        let own = config::parse::<config::Anything>(&self.settings_text(at)?)?.stack;
+        Ok(match at {
+            _ if !own.is_empty() => own,
+            Location::User => Vec::new(),
+            Location::Layer(layer) => vec![layer.clone()],
+            Location::Local => self.config.root.clone(),
+        })
+    }
+
+    pub fn add(&mut self, paths: &[RelPath], to: Option<&LayerName>, from: Option<&str>) -> Result<()> {
+        if let Some(name) = to
+            && let Some(problem) = &self.layer(name)?.problem
+        {
+            bail!("{name}: {problem}");
+        }
+        if let Some(provider_name) = from {
+            return self.add_from_provider(paths, to, provider_name);
+        }
+        ensure!(!self.config.order.is_empty(), "there is no layer to add to. Add one with: folay clone <source>");
+        // Resolve overlapping inputs against the same plan before moving any edits or changing folder rules.
+        let mut files = BTreeSet::new();
+        let mut folders = BTreeSet::new();
+        for path in paths {
+            self.check_add_target(path, to)?;
+            let full = path.join_to(&self.project.root);
+            if full.is_dir() && !full.is_symlink() {
+                if to.is_some() {
+                    for file in self.files_below(path) {
+                        if !self.plan.is_generated(&file) {
+                            self.check_add_target(&file, to)?;
+                            files.insert(file);
+                        }
+                    }
+                }
+                folders.insert(format!("{}/", Pattern::naming(path)));
+            } else {
+                files.insert(path.clone());
+            }
+        }
+        for file in files {
+            self.add_file(&file, to)?;
+        }
+        let rule = to.map_or("true".to_owned(), |layer| list(std::slice::from_ref(layer)));
+        for folder in folders {
+            self.add_rule(&folder, &rule)?;
+        }
+        self.load()
+    }
+
+    fn check_add_target(&self, path: &RelPath, to: Option<&LayerName>) -> Result<()> {
+        ensure!(!self.plan.is_generated(path), "{path} is generated and cannot be added to a layer");
+        if let Some(name) = to {
+            ensure!(self.plan.may_have(name, path), "{path}: the current path rules exclude layer {name}");
+        }
+        Ok(())
+    }
+
+    fn add_rule(&mut self, pattern: &str, rule: &str) -> Result<()> {
+        let local = config::parse::<config::Anything>(&self.settings_text(&Location::Local)?)?;
+        let to = if local.paths.contains_key(pattern) { Location::Local } else { self.location(None)? };
+        self.set(&to, &[(&config::rule_key(pattern), Some(rule))])
+    }
+
+    fn add_from_provider(&mut self, paths: &[RelPath], to: Option<&LayerName>, provider_name: &str) -> Result<()> {
+        let provider = self
+            .config
+            .config
+            .provider
+            .get(provider_name)
+            .with_context(|| format!("unknown provider {provider_name:?}"))?;
+        let meta_rule = to.map_or("true".to_owned(), |layer| list(std::slice::from_ref(layer)));
+        let location = to.map_or_else(|| self.location(None), |layer| Ok(Location::Layer(layer.clone())))?;
+        let local = config::parse::<config::Anything>(&self.settings_text(&Location::Local)?)?;
+        let mut edits: Vec<(String, String)> = Vec::new();
+        let mut existing_meta = BTreeSet::new();
+        let engine = self.full_engine()?;
+        for path in paths {
+            let pattern = Pattern::naming(path);
+            if let Location::Layer(name) = &location {
+                ensure!(!local.paths.contains_key(&pattern), "{path}: a local rule overrides layer {name}");
+            }
+            let rule_value = format!("{{ from = {} }}", config::quoted_value(provider_name));
+            edits.push((config::rule_key(&pattern), rule_value));
+            for meta in command::meta_files(provider, &engine, path.as_str())? {
+                let meta_path = RelPath::parse(&meta)?;
+                self.check_add_target(&meta_path, to)?;
+                let key = Pattern::naming(&meta_path);
+                if !self.config.config.paths.contains_key(&key) {
+                    edits.push((config::rule_key(&key), meta_rule.clone()));
+                }
+                if !self.config.order.is_empty() && meta_path.join_to(&self.project.root).is_file() {
+                    existing_meta.insert(meta_path);
+                }
+            }
+        }
+        let pairs: Vec<(&str, Option<&str>)> = edits.iter().map(|(k, v)| (k.as_str(), Some(v.as_str()))).collect();
+        self.set(&location, &pairs)?;
+        for meta_path in existing_meta {
+            self.add_file(&meta_path, to)?;
+        }
+        self.load()
+    }
+
+    fn files_below(&self, folder: &RelPath) -> Vec<RelPath> {
+        self.plan.entries.keys().filter(|file| file.is_below(folder)).cloned().collect()
+    }
+
+    fn add_file(&mut self, path: &RelPath, to: Option<&LayerName>) -> Result<()> {
+        let from = self.plan.entries.get(path).and_then(Entry::layers).map(|(from, _)| from.clone());
+        let content = match self.shown(path) {
+            Ok(Some(shown)) => Some(shown),
+            Ok(None) | Err(_) => self.found(path)?,
+        };
+        let content = content.with_context(|| format!("there is no file {path}"))?;
+        if let Content::Link(target) = &content {
+            ensure!(self.link_stays_inside(path, target), "{path}: symlink points outside the project or into .git");
+        }
+        let rule = self.plan.rules.for_path(path);
+        let named = rule.is_some_and(|(pattern, rule)| pattern.names(path) && *rule != Rule::Off);
+        let excluded = rule.is_some_and(|(_, rule)| *rule == Rule::Off);
+        if excluded || !named && self.tracked.contains_key(path) {
+            self.add_rule(&Pattern::naming(path), "true")?;
+        }
+        let name = to.or(self.plan.target(path)).context("no layer may have this path")?.clone();
+        let layer = self.layer(&name)?;
+        if let Some(problem) = &layer.problem {
+            bail!("{name}: {problem}");
+        }
+        let (holder, own) = (layer.holder.clone(), layer.source.read(path)?);
+        if let Some(Edited::Changed(prev)) = self.state.edited(&holder, path)?
+            && prev != content
+        {
+            let kept = self.state.set_aside(&holder, path, &prev)?;
+            eprintln!("{path}: previous unsaved edit for {name} is kept in {}", self.files.relative(&kept).display());
+        }
+        if own.as_ref() == Some(&content) {
+            self.state.forget(&holder, path)?;
+        } else {
+            let seen = self.state.placed.get(path).and_then(|placed| placed.version.as_ref());
+            if let Some(previous) = &own
+                && !seen.is_some_and(|(source, hash)| *source == holder && *hash == previous.hash())
+            {
+                let kept = self.state.set_aside(&holder, path, previous)?;
+                eprintln!("{path}: previous version of {name} is kept in {}", self.files.relative(&kept).display());
+            }
+            if let Some(lower) = from.as_ref().filter(|l| *l != &name)
+                && let Ok(Some(lower_content)) = self.version(lower, path)
+            {
+                let commit =
+                    self.layer(lower)?.source.history().map(crate::source::History::head_commit).transpose()?.flatten();
+                self.state
+                    .override_bases
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(path.clone(), OverrideBase { below: lower.clone(), commit, hash: lower_content.hash() });
+                self.state.override_clashes.remove(path);
+            }
+            self.state.save(&holder, path, &content, Base::of(own))?;
+            println!("{path} goes to {name} with the next push");
+        }
+        // The version that moved, or one that is the same, would hide the one it became. Others were hidden before.
+        for above in self.config.order.clone().into_iter().skip_while(|layer| *layer != name).skip(1) {
+            if from.as_ref() == Some(&above) || self.version(&above, path).ok().flatten().as_ref() == Some(&content) {
+                self.take_out(&above, path)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn rm(&mut self, paths: &[RelPath], keep: bool) -> Result<()> {
+        let mut waiting = BTreeMap::new();
+        let mut published = BTreeMap::new();
+        for name in &self.config.order {
+            let layer = self.layer(name)?;
+            waiting.insert(name.clone(), layer.waiting()?);
+            published.insert(name.clone(), layer.published()?);
+        }
+        for path in paths {
+            let folder = format!("{}/", Pattern::naming(path));
+            if self.config.config.paths.contains_key(&folder) {
+                self.unset_rule(&folder)?;
+            }
+            let mut files = self.files_below(path);
+            if files.is_empty() {
+                files.push(path.clone());
+            }
+            for file in files {
+                self.rm_file(&file, keep, &waiting, &published)?;
+            }
+            self.resolve()?;
+        }
+        self.load()
+    }
+
+    fn rm_file(
+        &mut self,
+        path: &RelPath,
+        keep: bool,
+        waiting: &BTreeMap<LayerName, BTreeSet<RelPath>>,
+        published: &BTreeMap<LayerName, BTreeSet<RelPath>>,
+    ) -> Result<()> {
+        let entry = self.plan.entries.get(path).with_context(|| format!("{path} is not part of the overlay"))?;
+        self.state.override_clashes.remove(path);
+        let (from, edits) = match entry {
+            Entry::Generated { .. } => {
+                if keep {
+                    self.state.placed.remove(path);
+                    self.state.give_back(path)?;
+                }
+                // Replacing the rule in one edit keeps broad layer rules from picking up the output during reload.
+                let pattern = Pattern::naming(path);
+                let local = config::parse::<config::Anything>(&self.settings_text(&Location::Local)?)?;
+                let to = if local.paths.contains_key(&pattern) { Location::Local } else { self.location(None)? };
+                return self.set(&to, &[(&config::rule_key(&pattern), Some("false"))]);
+            }
+            Entry::Linked { layer, .. } => (layer.clone(), layer.clone()),
+            Entry::Separate { from, edits, .. } => (from.clone(), edits.clone()),
+        };
+        let supplied = from != edits || self.plan.below.contains_key(path);
+        let holder = self.layer(&edits)?.holder.clone();
+        let is_edited = matches!(self.state.edit(&holder, path), Some(Edit::Changed { .. }));
+        let is_ours = from == edits || is_edited;
+        let waiting_has = waiting.get(&edits).is_some_and(|paths| paths.contains(path));
+        let published_has = published.get(&edits).is_some_and(|paths| paths.contains(path));
+        let unpushed = is_edited || waiting_has || !published_has;
+        let only_here = !supplied && unpushed;
+        if only_here && !keep {
+            println!("{path} has text that was never pushed and stays as an ordinary file");
+        }
+        let is_ordinary = keep || only_here;
+        let content = if is_ordinary {
+            Some(self.shown(path)?.with_context(|| format!("the layer {from} lost {path}"))?)
+        } else {
+            self.shown(path).ok().flatten()
+        };
+        if supplied
+            && is_ours
+            && !keep
+            && unpushed
+            && let Some(content) = &content
+        {
+            let kept = self.state.set_aside(&holder, path, content)?;
+            println!("{path}: override was never pushed and is kept in {}", self.files.relative(&kept).display());
+        }
+        if is_ours {
+            self.take_out(&edits, path)?;
+        }
+        if (!is_ours || is_ordinary) && self.plan.rules.for_path(path).is_some_and(|(pattern, _)| pattern.names(path)) {
+            self.unset_rule(&Pattern::naming(path))?;
+        }
+        let returns =
+            self.plan.rules.for_path(path).is_some_and(|(pattern, rule)| !pattern.names(path) && *rule != Rule::Off);
+        if !is_ours || is_ordinary && (supplied || returns) {
+            self.set_rule(&Pattern::naming(path), Some("false"))?;
+        }
+        if let (true, Some(content)) = (is_ordinary, content) {
+            let linked = self.state.placed.remove(path).is_none_or(|placed| placed.link.is_some());
+            if !self.is_dry() && (linked || self.files.read(path)?.as_ref() != Some(&content)) {
+                self.files.remove(path)?;
+                self.files.write(path, &content)?;
+            }
+            self.state.give_back(path)?;
+        }
+        Ok(())
+    }
+
+    /// Takes a layer out of the stack. Its source stays as it is, and so does work in it that is nowhere else.
+    pub fn rm_layer(&mut self, name: &LayerName) -> Result<()> {
+        let layer = self.layer(name)?;
+        let holder = layer.holder.clone();
+        let data = self.project.layer(name);
+        let owned = layer.source.history().and_then(source::History::owned_path) == Some(data.as_path());
+        let is_safe = owned && !layer.has_unsent()?;
+        let top = self.config.order.last().filter(|top| *top != name).cloned().map(Location::Layer);
+        // Override inherited defaults in this project. A layer's own stack still travels with it.
+        if self.config.root.contains(name) {
+            let left: Vec<_> = self.config.root.iter().filter(|&layer| layer != name).cloned().collect();
+            self.set(&Location::Local, &[("stack", Some(&list(&left)))])?;
+        }
+        for place in [top, Some(Location::Local)].into_iter().flatten() {
+            let own = config::parse::<config::Anything>(&self.settings_text(&place)?)?;
+            if place != Location::Local && own.stack.contains(name) {
+                let left: Vec<_> = own.stack.into_iter().filter(|layer| layer != name).collect();
+                self.set(&place, &[("stack", Some(&list(&left)))])?;
+            }
+            if own.layer.contains_key(name) && !self.config.order.contains(name) {
+                self.set(&place, &[(&format!("layer.{name}"), None)])?;
+            }
+        }
+        ensure!(!self.config.order.contains(name), "another layer brings {name} along. Change that layer's stack");
+        self.places.forget(name)?;
+        let edits: Vec<_> = self.state.edits(&holder).map(|(path, _)| path.as_str()).collect();
+        if !edits.is_empty() {
+            let folder = self.state.folder_of(&holder);
+            println!("{name}: not pushed and kept in {}: {}", folder.display(), edits.join(", "));
+        }
+        if data.exists() && !self.is_dry() {
+            if is_safe {
+                std::fs::remove_dir_all(data)?;
+            } else if !owned {
+                println!("{name}: previous layer data kept in {}", data.display());
+            } else {
+                println!("{name}: work that was not pushed is kept in {}", data.display());
+            }
+        }
+        Ok(())
+    }
+
+    fn set_rule(&mut self, pattern: &str, rule: Option<&str>) -> Result<()> {
+        let to = self.location(None)?;
+        self.set(&to, &[(&config::rule_key(pattern), rule)])
+    }
+
+    /// Remove project rules at their source, and override user defaults locally.
+    fn unset_rule(&mut self, pattern: &str) -> Result<()> {
+        let top = self.config.order.last().cloned().map(Location::Layer);
+        for place in [top, Some(Location::Local)].into_iter().flatten() {
+            if config::parse::<config::Anything>(&self.settings_text(&place)?)?.paths.contains_key(pattern) {
+                self.set(&place, &[(&config::rule_key(pattern), None)])?;
+            }
+        }
+        if self.config.config.paths.contains_key(pattern) {
+            if self.places.user_rule(pattern)? {
+                self.set(&Location::Local, &[(&config::rule_key(pattern), Some("false"))])?;
+            } else {
+                self.set_rule(pattern, Some("false"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The project folder is put in order first, since layers in place merge right there.
+    pub fn pull(&mut self, only: &[LayerName]) -> Result<()> {
+        self.pull_with_mode(only, PullMode::Manual)
+    }
+
+    fn load_without_auto_accept(&mut self) -> Result<()> {
+        self.skip_auto_accept = true;
+        let loaded = self.load();
+        self.skip_auto_accept = false;
+        loaded
+    }
+
+    pub fn pull_with_mode(&mut self, only: &[LayerName], mode: PullMode) -> Result<()> {
+        let layers = self.chosen(only)?;
+        self.regenerate = only.is_empty();
+        if self.is_dry() {
+            for name in layers {
+                announce(&name, "newer versions of", &self.layer(&name)?.incoming()?);
+            }
+            return Ok(());
+        }
+        let saved_regen = self.regenerate;
+        self.regenerate = false;
+        self.settle_layers_only()?;
+        self.regenerate = saved_regen;
+        self.problems.clear();
+        self.blocked.clear();
+        for name in layers {
+            let _layer_lock = self.layer(&name)?.source.history().map(crate::source::History::lock).transpose()?;
+            self.reconcile(&name)?;
+            if self.layer(&name)?.repository().is_some() {
+                self.hand_over(&name)?;
+            }
+            let edits = self.edits_of(&name)?;
+            if mode == PullMode::Manual {
+                self.state.auto_clashes.remove(&name);
+            }
+            let path_conflicts = self.path_conflicts_for(&name);
+            let layer = self.layer(&name)?;
+            let mut clean = false;
+            match layer.source.pull(&edits, layer.conflict, &path_conflicts, mode) {
+                Ok(PullOutcome::Clean) => {
+                    self.state.auto_clashes.remove(&name);
+                    clean = true;
+                }
+                Ok(PullOutcome::AutoClashed(clashes)) => {
+                    self.state.auto_clashes.insert(name.clone(), clashes);
+                }
+                Err(error) => {
+                    self.problems.insert(name.to_string(), format!("{error:#}"));
+                }
+            }
+            if clean {
+                self.forget_discarded(&name)?;
+            } else if let Some(history) = self.layer(&name)?.source.history() {
+                let _ = history.take_discarded();
+            }
+            self.follow_merge(&name)?;
+        }
+        self.load_without_auto_accept()?;
+        self.merge_overrides()?;
+        self.state.store()
+    }
+
+    pub fn push(&mut self, only: &[LayerName], message: Option<&str>) -> Result<()> {
+        self.push_with_mode(only, message, PullMode::Manual)
+    }
+
+    pub fn push_with_mode(&mut self, only: &[LayerName], message: Option<&str>, mode: PullMode) -> Result<()> {
+        if only.is_empty() {
+            self.push_providers()?;
+        }
+        for name in self.chosen(only)? {
+            let _layer_lock = if self.is_dry() {
+                None
+            } else {
+                self.layer(&name)?.source.history().map(crate::source::History::lock).transpose()?
+            };
+            if let Some(clashed) = self.state.auto_clashes.get(&name).filter(|c| !c.is_empty()) {
+                let paths: Vec<&str> = clashed.iter().map(RelPath::as_str).collect();
+                self.problems.insert(
+                    name.to_string(),
+                    format!(
+                        "automatic pull clashed on {}. Run `folay pull {name}` and resolve it first",
+                        paths.join(", ")
+                    ),
+                );
+                continue;
+            }
+            let override_clashed: Vec<String> = self
+                .state
+                .override_clashes
+                .keys()
+                .filter(|path| self.plan.entries.get(*path).and_then(Entry::layers).is_some_and(|(_, e)| *e == name))
+                .map(ToString::to_string)
+                .collect();
+            if !override_clashed.is_empty() {
+                self.problems.insert(
+                    name.to_string(),
+                    format!(
+                        "override clashed with changes below on {}. Edit to resolve before pushing",
+                        override_clashed.join(", ")
+                    ),
+                );
+                continue;
+            }
+            self.reconcile(&name)?;
+            if self.is_dry() {
+                let edits = self.edits_of(&name)?.into_iter().map(|(path, _)| path);
+                let paths = edits.chain(self.layer(&name)?.waiting()?).collect();
+                announce(&name, "would get", &paths);
+                continue;
+            }
+            let edit_paths: Vec<RelPath> =
+                self.edits_of(&name)?.into_iter().map(|(p, _)| p).chain(self.layer(&name)?.waiting()?).collect();
+            let trailers = self.override_trailers(&name, &edit_paths);
+            let taken = self.hand_over(&name)?;
+            let edits = self.edits_of(&name)?;
+            let path_conflicts = self.path_conflicts_for(&name);
+            let layer = self.layer(&name)?;
+            let is_git = layer.source.history().is_some();
+            let mut clean = false;
+            match layer.source.push(&edits, message, &trailers, layer.conflict, &path_conflicts, mode) {
+                Ok(Pushed::Sent) => {
+                    println!("{name}: sent");
+                    clean = true;
+                    if is_git
+                        && !trailers.is_empty()
+                        && let Some(bases) = self.state.override_bases.get_mut(&name)
+                    {
+                        for path in &edit_paths {
+                            bases.remove(path);
+                        }
+                    }
+                }
+                Ok(Pushed::Kept) => {
+                    println!("{name}: committed, there is no remote");
+                    clean = true;
+                }
+                Ok(Pushed::Nothing) if taken => {
+                    println!("{name}: stored");
+                    clean = true;
+                }
+                Ok(Pushed::Nothing) => {
+                    clean = true;
+                }
+                Ok(Pushed::AutoClashed(clashes)) => {
+                    self.state.auto_clashes.insert(name.clone(), clashes);
+                }
+                Err(error) => {
+                    self.problems.insert(name.to_string(), format!("{error:#}"));
+                }
+            }
+            if clean {
+                self.forget_discarded(&name)?;
+            } else if let Some(history) = self.layer(&name)?.source.history() {
+                let _ = history.take_discarded();
+            }
+            self.follow_merge(&name)?;
+        }
+        self.load_without_auto_accept()
+    }
+
+    /// Drops saved edits whose exact content was already saved to `set-aside/` during pull/push, leaving any newer
+    /// uncommitted edit untouched.
+    fn forget_discarded(&mut self, name: &LayerName) -> Result<()> {
+        let Some(discarded) = self.layer(name)?.source.history().map(crate::source::History::take_discarded) else {
+            return Ok(());
+        };
+        if discarded.is_empty() {
+            return Ok(());
+        }
+        let holder = self.holder(name)?.clone();
+        for (path, content) in discarded {
+            if self.state.edited(&holder, &path)? == Some(Edited::Changed(content)) {
+                self.state.forget(&holder, &path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn path_conflicts_for(&self, name: &LayerName) -> BTreeMap<RelPath, Conflict> {
+        let mut map = BTreeMap::new();
+        let rules = &self.plan.rules;
+        let mut record = |path: &RelPath| {
+            if let Some((_, Rule::On(treatment))) = rules.for_path(path)
+                && let Some(conflict) = treatment.conflict
+            {
+                map.insert(path.clone(), conflict);
+            }
+        };
+        for (path, entry) in &self.plan.entries {
+            if entry.layers().is_some_and(|(from, edits)| from == name || edits == name) {
+                record(path);
+            }
+        }
+        if let Ok(layer) = self.layer(name) {
+            for path in &layer.files {
+                record(path);
+            }
+            for (path, _) in self.state.edits(&layer.holder) {
+                record(path);
+            }
+        }
+        for key in self.config.config.paths.keys() {
+            if let Ok(Pattern::Path(path)) = Pattern::parse(key) {
+                record(&path);
+            }
+        }
+        map
+    }
+
+    /// Runs `put` for any generated path whose provider supports it and whose content changed, then reloads so
+    /// updated metadata files are captured and pushed with their layers.
+    fn push_providers(&mut self) -> Result<()> {
+        let mut engine = None;
+        let mut ran = false;
+        for (path, entry) in &self.plan.entries {
+            let Entry::Generated { generator: Generator::Provider { name, args, has_put: true, .. }, .. } = entry
+            else {
+                continue;
+            };
+            let Some(hash) = self.path_fingerprint(path)? else { continue };
+            let changed = self.state.placed.get(path).is_none_or(|placed| placed.hash != hash);
+            if self.is_dry() {
+                if changed {
+                    println!("{name}: would push {path}");
+                }
+                continue;
+            }
+            let provider = self.config.config.provider.get(name).context("missing provider")?;
+            if !changed && provider.check.is_empty() {
+                continue;
+            }
+            let engine = match &engine {
+                Some(engine) => engine,
+                None => engine.insert(self.full_engine()?),
+            };
+            if !changed
+                && command::check_path(&self.project.root, provider, engine, path.as_str(), args)? != Some(false)
+            {
+                continue;
+            }
+            // An incomplete upload can leave new metadata on disk. Never publish it before the data.
+            command::put_path(&self.project.root, name, provider, engine, path.as_str(), args)
+                .with_context(|| format!("cannot push {path}"))?;
+            println!("{name}: pushed {path}");
+            // Bytes written during the upload belong to the next push.
+            let placed = Placed::generated(hash);
+            self.state.placed.insert(path.clone(), placed);
+            ran = true;
+        }
+        if ran {
+            self.state.store()?;
+            self.load()?;
+        }
+        Ok(())
+    }
+
+    /// The named layers, lowest first, or all if none is named.
+    fn chosen(&self, only: &[LayerName]) -> Result<Vec<LayerName>> {
+        for name in only {
+            self.layer(name)?;
+        }
+        Ok(self.config.order.iter().filter(|name| only.is_empty() || only.contains(name)).cloned().collect())
+    }
+
+    /// Runs git on a layer, with its edits in reach. Files that are not the layer's are as they were afterwards,
+    /// whatever git writes there.
+    pub fn git(&mut self, folder: &Path, name: Option<&str>, args: &[OsString]) -> Result<ExitStatus> {
+        ensure!(!self.is_dry(), "folay cannot tell what a git command would do");
+        let name = match name {
+            Some(name) => LayerName::parse(name)?,
+            None => self.config.order.last().context("there is no layer")?.clone(),
+        };
+        let layer_lock = self.layer(&name)?.source.history().map(crate::source::History::lock).transpose()?;
+        self.reconcile(&name)?;
+        if self.layer(&name)?.repository().is_some() {
+            self.hand_over(&name)?;
+        }
+        let layer = self.layer(&name)?;
+        let (repo, inside) = layer.repository().with_context(|| format!("the layer {name} is not a git repository"))?;
+        let own =
+            |path: &RelPath| self.plan.entries.get(path).and_then(Entry::layers).is_some_and(|(from, _)| *from == name);
+        let protect_worktree = inside.is_none() && git_may_touch_worktree(args);
+        let mut protected: BTreeSet<RelPath> =
+            layer.files.iter().filter(|path| protect_worktree && !own(path)).cloned().collect();
+        if protect_worktree
+            && let Some(history) = layer.source.history()
+            && history.is_born()?
+            && history.ask(&["rev-parse", "-q", "--verify", "@{u}"])?.is_some()
+        {
+            for path in history.paths(&["diff", "--name-only", "--diff-filter=D", "-z", "@{u}..HEAD"])? {
+                if !own(&path) && path.join_to(&self.project.root).symlink_metadata().is_ok() {
+                    protected.insert(path);
+                }
+            }
+        }
+        let remembered = self.files.remember(protected)?;
+        let mut repo = repo.clone();
+        if let Some(lock) = &layer_lock {
+            let mut locked: Vec<PathBuf> = std::env::var_os(crate::project::LOCKED_REPOS_ENV)
+                .map_or_else(Vec::new, |val| std::env::split_paths(&val).collect());
+            locked.push(lock.path.clone());
+            let joined = std::env::join_paths(&locked)
+                .map_or_else(|_| lock.path.display().to_string(), |val| val.to_string_lossy().into_owned());
+            repo.env.insert(crate::project::LOCKED_REPOS_ENV.to_owned(), joined);
+        }
+        let history = layer.source.history().context("missing layer history")?;
+        let before = history.head_commit()?;
+        let is_inplace = inside.is_none();
+        let status = self.git.show(&repo, &inside.unwrap_or(folder.canonicalize()?), args)?;
+        self.files.put_back(remembered)?;
+        let moved = is_inplace && before != history.head_commit()?;
+        if moved {
+            history.join_split_conflicts()?;
+        }
+        self.follow_merge(&name)?;
+        // A mixed reset moves HEAD while leaving the previous bytes as a local edit.
+        if moved {
+            let holder = self.holder(&name)?.clone();
+            let placed_paths: Vec<RelPath> = self
+                .state
+                .placed
+                .iter()
+                .filter(|(_, placed)| placed.version.as_ref().is_some_and(|(from, _)| *from == holder))
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in placed_paths {
+                match self.layer(&name)?.source.read(&path) {
+                    Ok(Some(now)) => {
+                        if let Some(placed) = self.state.placed.get_mut(&path) {
+                            placed.hash = if placed.custom_mode { now.bytes_hash() } else { now.hash() };
+                            placed.version = Some((holder.clone(), now.hash()));
+                        }
+                    }
+                    Ok(None) => {
+                        self.state.placed.remove(&path);
+                    }
+                    Err(error) => {
+                        self.problems.insert(path.to_string(), format!("{error:#}"));
+                    }
+                }
+            }
+        }
+        drop(layer_lock);
+        self.problems.clear();
+        self.blocked.clear();
+        self.load_without_auto_accept()?;
+        Ok(status)
+    }
+
+    /// The saved edits of a layer that can be sent: not those of paths that the project tracks at the moment, and not
+    /// those with a clash.
+    fn edits_of(&mut self, name: &LayerName) -> Result<Vec<(RelPath, Edited)>> {
+        let holder = self.holder(name)?.clone();
+        let mut edits = Vec::new();
+        for path in self.state.edits(&holder).map(|(path, _)| path.clone()).collect::<Vec<_>>() {
+            let waits = self.plan.left.contains(&path) && path.as_str() != CONFIG;
+            let Some(edited) = self.state.edited(&holder, &path)?.filter(|_| !waits) else { continue };
+            if matches!(&edited, Edited::Changed(content) if is_marked(content)) {
+                self.problems.insert(path.to_string(), clash_text(name));
+            }
+            if let Edited::Changed(Content::Link(target)) = &edited
+                && !self.link_stays_inside(&path, target)
+            {
+                self.problems.insert(path.to_string(), "symlink points outside the project or into .git".to_owned());
+            }
+            if !self.problems.contains_key(path.as_str()) {
+                edits.push((path, edited));
+            }
+        }
+        Ok(edits)
+    }
+
+    /// Gives a source its edits and ends those it has now. Returns whether there were any.
+    fn hand_over(&mut self, name: &LayerName) -> Result<bool> {
+        let edits = self.edits_of(name)?;
+        let holder = self.holder(name)?.clone();
+        self.layer(name)?.source.take(&edits)?;
+        let mut taken = false;
+        for (path, edited) in edits {
+            let now = match self.layer(name)?.source.read(&path) {
+                Ok(now) => now,
+                Err(error) => {
+                    if error.downcast_ref::<files::EscapingLink>().is_none() {
+                        self.problems.insert(path.to_string(), format!("{error:#}"));
+                    }
+                    continue;
+                }
+            };
+            if now.map_or(Edited::Gone, Edited::Changed) == edited && self.layer(name)?.problem.is_none() {
+                // An edit made during the push starts from the bytes just handed to the layer.
+                if let Edited::Changed(content) = &edited
+                    && let Some(placed) = self.state.placed.get_mut(&path)
+                    && placed.hash == (if placed.custom_mode { content.bytes_hash() } else { content.hash() })
+                    && self.plan.entries.get(&path).and_then(Entry::layers).is_some_and(|(_, to)| to == name)
+                {
+                    placed.version = Some((holder.clone(), content.hash()));
+                }
+                self.state.forget(&holder, &path)?;
+                taken = true;
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Shows settings from elsewhere and puts them into effect if the answer is yes.
+    pub fn accept(&mut self, only: Option<&str>, yes: bool) -> Result<()> {
+        let mut matched = false;
+        for offer in self.offers.iter().filter(|offer| only.is_none_or(|name| name == offer.name())) {
+            matched = true;
+            println!("Settings from {}:", offer.name());
+            let changes = TextDiff::from_lines(&offer.accepted, &offer.offered);
+            print!("{}", changes.unified_diff().header("in effect", "offered"));
+            if self.is_dry() || yes || confirmed()? {
+                self.places.accept(offer.from.as_ref(), &offer.offered)?;
+            }
+        }
+        if let Some(name) = only {
+            ensure!(matched, "{name} has no pending settings to accept");
+        }
+        self.load()
+    }
+
+    /// A path from the command line, which is relative to the folder folay was started in.
+    pub fn path(&self, folder: &Path, text: &Path) -> Result<RelPath> {
+        let base = files::strip_verbatim(&folder.canonicalize()?);
+        let root = files::strip_verbatim(&self.project.root.canonicalize()?);
+        let plain = files::plain(&base.join(files::strip_verbatim(text)));
+        let inside = plain.strip_prefix(&root).ok();
+        let parts = inside.and_then(|path| path.iter().map(|part| part.to_str()).collect::<Option<Vec<_>>>());
+        let parts = parts.with_context(|| format!("{} is not inside the project", text.display()))?;
+        RelPath::parse(&parts.join("/"))
+    }
+}
+
+fn announce(layer: &LayerName, what: &str, paths: &BTreeSet<RelPath>) {
+    for path in paths {
+        println!("{layer}: {what} {path}");
+    }
+}
+
+fn confirmed() -> Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        bail!("there is no terminal to ask on. Accept with --yes");
+    }
+    print!("Accept? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().eq_ignore_ascii_case("y"))
+}
+
+/// The last part of a source as a layer's name.
+fn name_of(source: &str) -> String {
+    let last = source.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next().unwrap_or_default();
+    let plain = last.trim_end_matches(".git").to_lowercase();
+    plain.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '-' }).collect()
+}
+
+/// A path that means the same from every folder and, below the home folder, on every machine.
+fn portable(folder: &Path, text: &str) -> Result<String> {
+    if text.starts_with('~') {
+        return Ok(text.to_owned());
+    }
+    let base = files::strip_verbatim(&folder.canonicalize()?);
+    let full = files::strip_verbatim(&std::path::absolute(base.join(text))?);
+    let home = files::strip_verbatim(&etcetera::home_dir()?);
+    Ok(match full.strip_prefix(&home) {
+        Ok(rest) => format!("~/{}", rest.display().to_string().replace('\\', "/")),
+        Err(_) => full.display().to_string(),
+    })
+}
+
+/// Whether a `folay git ...` subcommand can modify files in the working tree.
+/// Commands like `commit` or `log` never touch non-layer files, so skipping `remember`/`put_back` avoids reverting
+/// concurrent edits made by the user while an editor is open.
+fn git_may_touch_worktree(args: &[OsString]) -> bool {
+    let sub = args.iter().filter_map(|a| a.to_str()).find(|a| !a.starts_with('-'));
+    !matches!(
+        sub,
+        Some(
+            "commit"
+                | "status"
+                | "diff"
+                | "log"
+                | "show"
+                | "branch"
+                | "tag"
+                | "remote"
+                | "config"
+                | "add"
+                | "push"
+                | "fetch"
+        )
+    )
+}
+
+fn list(layers: &[LayerName]) -> String {
+    let names: Vec<_> = layers.iter().map(|layer| config::quoted_value(layer.as_str())).collect();
+    format!("[{}]", names.join(", "))
+}
