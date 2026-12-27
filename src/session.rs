@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -7,8 +7,9 @@ use tempfile::TempDir;
 
 use crate::access::{self, Access};
 use crate::cli::Cli;
-use crate::config::{Accept, LayerName, Loaded, Places, ProviderOutput};
+use crate::config::{Accept, LayerName, LinkTarget, Loaded, Places, ProviderOutput};
 use crate::env;
+use crate::files;
 use crate::files::{Content, Files};
 use crate::git::Git;
 use crate::hide;
@@ -576,6 +577,39 @@ impl Session {
         }
     }
 
+    pub(crate) fn project_link(&self, path: &RelPath, target: &Path) -> Option<PathBuf> {
+        let logical = path.resolved(target)?;
+        let root = self.disk(path).root();
+        let parent = path.as_path().parent().map_or_else(|| root.to_owned(), |parent| root.join(parent));
+        files::relative_path(&parent, &self.project.root.join(logical.as_path()))
+    }
+
+    pub(crate) fn logical_link(&self, path: &RelPath, target: &Path) -> Option<PathBuf> {
+        if target.components().any(|component| matches!(component, Component::RootDir | Component::Prefix(_))) {
+            return None;
+        }
+        let root = self.disk(path).root();
+        let parent = path.as_path().parent().map_or_else(|| root.to_owned(), |parent| root.join(parent));
+        let full = files::plain(&parent.join(target));
+        let logical = full.strip_prefix(&self.project.root).ok()?;
+        let text =
+            logical.components().map(|component| component.as_os_str().to_str()).collect::<Option<Vec<_>>>()?.join("/");
+        let logical = RelPath::parse(&text).ok()?;
+        files::relative_path(path.as_path().parent().unwrap_or_else(|| Path::new("")), logical.as_path())
+    }
+
+    fn project_content(&self, path: &RelPath, content: Content) -> Result<Content> {
+        if self.plan.link_target(path) == Some(LinkTarget::Project)
+            && let Content::Link(target) = content
+        {
+            let target = self
+                .project_link(path, &target)
+                .with_context(|| format!("{path}: link target is outside the project"))?;
+            return Ok(Content::Link(target));
+        }
+        Ok(content)
+    }
+
     /// Brings the project folder in line with the plan.
     pub fn settle(&mut self) -> Result<()> {
         self.settle_inner(true)
@@ -1108,6 +1142,7 @@ impl Session {
         };
         let mut content = content;
         let access = entry.access().clone();
+        content = self.project_content(path, content)?;
         self.match_project_mode(path, &mut content, &access)?;
         if let Entry::Linked { link, .. } = entry
             && matches!(&original, Some(original @ Content::File { .. }) if *original == content)

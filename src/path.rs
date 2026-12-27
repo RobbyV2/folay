@@ -48,27 +48,29 @@ impl RelPath {
 
     /// Whether a symlink placed at `self` pointing to `target` stays inside the project and never enters `.git`.
     pub fn resolves_inside(&self, target: &Path) -> bool {
+        self.resolved(target).is_some()
+    }
+
+    pub fn resolved(&self, target: &Path) -> Option<Self> {
         let mut stack: Vec<String> = self.0.split('/').map(str::to_owned).collect();
         stack.pop();
         for part in target.components() {
             match part {
                 Component::CurDir => {}
                 Component::ParentDir => {
-                    if stack.pop().is_none() {
-                        return false;
-                    }
+                    stack.pop()?;
                 }
                 Component::Normal(name) => {
-                    let Some(name) = name.to_str() else { return false };
+                    let name = name.to_str()?;
                     if !is_ordinary(name) {
-                        return false;
+                        return None;
                     }
                     stack.push(name.to_owned());
                 }
-                Component::RootDir | Component::Prefix(_) => return false,
+                Component::RootDir | Component::Prefix(_) => return None,
             }
         }
-        !stack.is_empty()
+        (!stack.is_empty()).then(|| Self(stack.join("/")))
     }
 
     /// The argument that limits a git command to this path, counted from the root of the working folder.

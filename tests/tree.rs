@@ -1,3 +1,8 @@
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+
 use serde_json::json;
 
 use crate::world::{Dir, World};
@@ -30,6 +35,53 @@ fn only_the_projects_folder_is_checked_out() {
     assert_eq!(p.read("A"), "1");
     assert!(p.exists(".git/folay/layers/mine/me/app/A") && !p.exists(".git/folay/layers/mine/me/other"));
     assert_eq!(p.status().of("A", "place"), "symlink");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fresh_restore_resolves_directory_links_to_project_files() {
+    let w = World::new();
+    let url = w.remote(
+        "notes",
+        &[
+            ("factorio-web/CLAUDE.md", "root guide\n"),
+            (
+                "factorio-web/folay.toml",
+                "[paths]\n\".project-notes/\" = { place = \"directory\", link = \"project\" }\n\"CLAUDE.md\" = { place = \"copy\" }\n",
+            ),
+        ],
+    );
+    let source = w.checkout(&url, "notes-work");
+    fs::create_dir_all(source.path().join("factorio-web/.project-notes")).unwrap();
+    symlink("../CLAUDE.md", source.path().join("factorio-web/.project-notes/CURRENT.md")).unwrap();
+    source.publish("directory link");
+
+    let first = w.project("first");
+    let second = w.project("second");
+    for project in [&first, &second] {
+        project.folay(&["clone", &url, "--dir", "factorio-web", "--name", "notes", "--top", "--accept", "auto"]);
+        project.folay(&["pull"]);
+        assert_eq!(project.read(".project-notes/CURRENT.md"), "root guide\n");
+        assert!(project.path().join(".project-notes").is_symlink());
+        assert_eq!(project.git(&["status", "--porcelain"]), "");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_directory_link_still_rejects_an_escape() {
+    let w = World::new();
+    let layer = w.folder("layer", &[("CLAUDE.md", "root guide\n")]);
+    fs::create_dir_all(layer.path().join(".project-notes")).unwrap();
+    symlink("../../OUTSIDE", layer.path().join(".project-notes/CURRENT.md")).unwrap();
+    let project = w.project("app");
+    project.local(&format!(
+        "stack = [\"layer\"]\n[layer.layer]\nfrom = '{}'\nplace = \"copy\"\n[paths]\n\".project-notes/\" = {{ place = \"directory\", link = \"project\" }}\n\"CLAUDE.md\" = {{ place = \"copy\" }}\n",
+        layer.path().display()
+    ));
+    let error = project.folay_fails(&["pull"]);
+    assert!(error.contains("outside"), "{error}");
+    assert!(!project.exists(".project-notes/CURRENT.md"));
 }
 
 #[test]

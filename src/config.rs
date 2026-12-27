@@ -237,6 +237,12 @@ pub enum Place {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum LinkTarget {
+    Project,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Conflict {
     Merge,
     Rebase,
@@ -326,6 +332,8 @@ pub struct Treatment {
     /// Only these layers count for the path.
     pub layers: Option<Vec<LayerName>>,
     pub place: Option<Place>,
+    /// `project` makes links under a directory placement resolve against project paths.
+    pub link: Option<LinkTarget>,
     pub access: Option<Access>,
     pub conflict: Option<Conflict>,
     pub generator: Option<GeneratorSpec>,
@@ -336,6 +344,7 @@ pub struct Treatment {
 struct TreatmentRaw {
     layers: Option<Vec<LayerName>>,
     place: Option<Place>,
+    link: Option<LinkTarget>,
     access: Option<Access>,
     conflict: Option<Conflict>,
     text: Option<String>,
@@ -375,7 +384,14 @@ impl TryFrom<TreatmentRaw> for Treatment {
         {
             bail!("`access` does not apply to links");
         }
-        Ok(Self { layers: raw.layers, place: raw.place, access: raw.access, conflict: raw.conflict, generator })
+        Ok(Self {
+            layers: raw.layers,
+            place: raw.place,
+            link: raw.link,
+            access: raw.access,
+            conflict: raw.conflict,
+            generator,
+        })
     }
 }
 
@@ -388,7 +404,7 @@ impl Treatment {
 #[derive(Deserialize)]
 #[serde(
     untagged,
-    expecting = "a rule is true, false, a list of layers, or a table with layers, place, access, conflict, text, template or from"
+    expecting = "a rule is true, false, a list of layers, or a table with layers, place, link, access, conflict, text, template or from"
 )]
 enum RuleText {
     Switch(bool),

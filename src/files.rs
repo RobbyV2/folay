@@ -610,6 +610,29 @@ pub fn plain(path: &Path) -> PathBuf {
     plain
 }
 
+pub fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
+    let from: Vec<_> = from.components().collect();
+    let to: Vec<_> = to.components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let from_absolute = from
+        .first()
+        .is_some_and(|component| matches!(component, std::path::Component::RootDir | std::path::Component::Prefix(_)));
+    let to_absolute = to
+        .first()
+        .is_some_and(|component| matches!(component, std::path::Component::RootDir | std::path::Component::Prefix(_)));
+    if from_absolute != to_absolute || common == 0 && from_absolute {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for _ in common..from.len() {
+        relative.push("..");
+    }
+    for component in to.iter().skip(common) {
+        relative.push(component.as_os_str());
+    }
+    Some(if relative.as_os_str().is_empty() { PathBuf::from(".") } else { relative })
+}
+
 fn is_missing(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }

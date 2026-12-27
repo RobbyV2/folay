@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::config::LayerName;
+use crate::config::{LayerName, LinkTarget};
 use crate::files::{self, Content, Files, Hop};
 use crate::path::RelPath;
 use crate::plan::{Link, Root};
@@ -152,8 +152,18 @@ impl Session {
     /// Resolve a content link in the directory where it will actually live. Links that
     /// cross a working root could change meaning when the directory moves.
     pub fn safe_link(&self, path: &RelPath, target: &Path, hop: &dyn Fn(&RelPath) -> Hop) -> bool {
+        let resolve_hop = |rel: &RelPath| match hop(rel) {
+            Hop::Link(target) if self.plan.link_target(rel) == Some(LinkTarget::Project) => {
+                self.logical_link(rel, &target).map_or(Hop::Disk, Hop::Link)
+            }
+            other => other,
+        };
+        if self.plan.link_target(path) == Some(LinkTarget::Project) {
+            let target = self.logical_link(path, target).unwrap_or_else(|| target.to_owned());
+            return files::resolves_inside_with(&self.project.root, path, &target, &resolve_hop);
+        }
         let Some((root, kind)) = self.plan.root(path) else {
-            return files::resolves_inside_with(&self.project.root, path, target, hop);
+            return files::resolves_inside_with(&self.project.root, path, target, &resolve_hop);
         };
         if kind == Root::File {
             return false;

@@ -4,7 +4,9 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::access::Access;
-use crate::config::{GeneratorSpec, LayerName, Place, Provider, ProviderOutput, Rule, TemplateRef, Treatment};
+use crate::config::{
+    GeneratorSpec, LayerName, LinkTarget, Place, Provider, ProviderOutput, Rule, TemplateRef, Treatment,
+};
 use crate::path::{Pattern, RelPath};
 use crate::project::{IndexMode, Tracked};
 
@@ -373,11 +375,39 @@ pub struct Plan {
     pub parked: BTreeSet<RelPath>,
     /// Regular files that must remain visible to Git's untracked-file checks.
     pub protected: BTreeSet<RelPath>,
+    /// Link targets configured for directory roots.
+    pub link_targets: BTreeSet<RelPath>,
     pub rules: Rules,
     pub stack: Vec<LayerName>,
 }
 
 /// `stack` is lowest first. `tracked` are the paths the project's git tracks.
+fn directory_link_targets(rules: &Rules) -> BTreeSet<RelPath> {
+    rules
+        .0
+        .iter()
+        .filter_map(|(_, pattern, rule)| match (pattern, rule) {
+            (Pattern::Folder(folder), Rule::On(treatment))
+                if treatment.link.is_some() && treatment.place == Some(Place::Directory) =>
+            {
+                Some(folder.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn add_link_target(plan: &mut Plan, path: &RelPath, treatment: &Treatment) -> Result<()> {
+    if treatment.link.is_none() {
+        return Ok(());
+    }
+    let Some(folder) = path.folders().next() else {
+        bail!("{path}: `link` requires a directory path");
+    };
+    plan.link_targets.insert(folder);
+    Ok(())
+}
+
 pub fn resolve(
     stack: &[LayerView],
     paths: &BTreeMap<String, Rule>,
@@ -387,6 +417,7 @@ pub fn resolve(
     let rules = Rules::parse(paths, providers)?;
     let mut plan = Plan {
         roots: rules.declared_roots()?,
+        link_targets: directory_link_targets(&rules),
         rules,
         stack: stack.iter().map(|layer| layer.name.clone()).collect(),
         ..Plan::default()
@@ -428,6 +459,9 @@ pub fn resolve(
 
         let (Some(from), Some(top)) = (holding.next(), allowed.last()) else { continue };
         let place = treatment.place.unwrap_or(from.place);
+        if treatment.link.is_some() && place != Place::Directory {
+            bail!("{path}: `link` requires directory placement");
+        }
         if place == Place::Inplace && from.place != Place::Inplace
             || from.place == Place::Inplace && matches!(place, Place::Symlink | Place::Hardlink)
         {
@@ -437,6 +471,7 @@ pub fn resolve(
             plan.left.insert(path.clone());
             continue;
         }
+        add_link_target(&mut plan, path, &treatment)?;
         // A route or access rule within a declared folder can change a file's treatment without splitting the link.
         if !matches!(plan.root(path), Some((_, Root::Directory))) {
             match place {
@@ -444,7 +479,7 @@ pub fn resolve(
                     if place == Place::Directory
                         && let Some(folder) = path.folders().next()
                     {
-                        layer_folders.insert(folder);
+                        layer_folders.insert(folder.clone());
                     } else {
                         plan.roots.insert(path.clone(), Root::File);
                         if place == Place::Sparse {
@@ -553,6 +588,11 @@ impl Plan {
 
     pub fn parked_path(&self, path: &RelPath) -> bool {
         !self.parked.is_empty() && (self.parked.contains(path) || path.folders().any(|p| self.parked.contains(&p)))
+    }
+
+    pub fn link_target(&self, path: &RelPath) -> Option<LinkTarget> {
+        let (root, kind) = self.root(path)?;
+        (kind == Root::Directory && self.link_targets.contains(root)).then_some(LinkTarget::Project)
     }
 
     pub fn place(&self, path: &RelPath, entry: &Entry) -> Place {
@@ -897,6 +937,13 @@ mod tests {
             let file = path(file);
             assert_eq!(p.place(&file, &p.entries[&file]), expected);
         }
+    }
+
+    #[test]
+    fn a_directory_link_can_target_project_paths() {
+        let p = plan(&[layer("mine", &["notes/a"])], r#""notes/" = { place = "directory", link = "project" }"#, &[])
+            .unwrap();
+        assert_eq!(p.link_target(&path("notes/a")), Some(LinkTarget::Project));
     }
 
     #[test]

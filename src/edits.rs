@@ -92,6 +92,12 @@ impl Session {
     /// What the user has at a path. A link into a layer stands for the file it leads to, also if it was moved there.
     pub fn found(&self, path: &RelPath) -> Result<Option<Content>> {
         let content = self.disk(path).read(path)?;
+        if self.plan.link_target(path) == Some(crate::config::LinkTarget::Project)
+            && let Some(Content::Link(target)) = &content
+            && let Some(target) = self.logical_link(path, target)
+        {
+            return Ok(Some(Content::Link(target)));
+        }
         let Some(Content::Link(text)) = &content else { return Ok(content) };
         for (origin, placed) in &self.state.placed {
             if let Some((Link::Symlink, target)) = &placed.link
@@ -130,7 +136,11 @@ impl Session {
         let shown = self.shown(path)?;
         let is_interrupted = placed.is_some_and(|placed| placed.writing) && is_beginning(&content, shown.as_ref());
         let ignore_exec = self.has_custom_mode(path) || placed.is_some_and(|placed| placed.custom_mode);
-        let matches_shown = if ignore_exec {
+        let matches_shown = if self.plan.link_target(path) == Some(crate::config::LinkTarget::Project)
+            && let (Content::Link(actual), Some(Content::Link(expected))) = (&content, &shown)
+        {
+            self.project_link(path, actual) == self.project_link(path, expected)
+        } else if ignore_exec {
             shown.as_ref().is_some_and(|s| s.bytes_hash() == content.bytes_hash())
         } else {
             shown.as_ref() == Some(&content)
