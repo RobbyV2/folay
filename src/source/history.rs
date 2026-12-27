@@ -192,7 +192,7 @@ impl History {
     }
 
     pub fn take_discarded(&self) -> BTreeMap<RelPath, Content> {
-        self.discarded.lock().map_or_default(|mut guard| std::mem::take(&mut *guard))
+        std::mem::take(&mut *self.discarded.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     pub fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
