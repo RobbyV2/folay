@@ -37,6 +37,64 @@ fn files_are_ordinary_ones_without_a_second_copy() {
     assert_eq!(p.status().of("CLAUDE.md", "marks"), json!([]));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_branch_switch_and_an_inplace_pull_keep_unseen_edits_in_private_working_files() {
+    let w = World::new();
+    let p = w.project("app");
+    p.git(&["switch", "-qc", "project"]);
+    for path in ["notes/a.md", "NOTES.md"] {
+        p.write(path, "project");
+    }
+    p.git(&["add", "."]);
+    p.git(&["commit", "-qm", "project notes"]);
+    p.git(&["switch", "-q", "main"]);
+
+    let base = "one\ntwo\nthree\nfour\nfive\n";
+    let url = w.remote("mine", &[("notes/a.md", base), ("NOTES.md", base), ("visible", "ordinary")]);
+    p.local("[paths]\n'notes/' = { place = 'directory' }\n'NOTES.md' = { place = 'backed' }\n");
+    p.folay(&["clone", &url]);
+    assert!(p.path().join("notes").is_symlink() && p.path().join("NOTES.md").is_symlink());
+    assert_eq!(p.status().of("visible", "place"), "inplace");
+    let working = p.at(".git/folay/working");
+    p.replace("notes/a.md", &base.replace("five", "local"));
+    working.replace("NOTES.md", &base.replace("five", "personal"));
+    p.write("notes/new.md", "created here");
+    p.git(&["switch", "-q", "project"]);
+    assert_eq!(p.read("notes/a.md"), "project");
+    assert_eq!(p.read("NOTES.md"), "project");
+    assert_eq!(working.read("notes/a.md"), base.replace("five", "local"));
+    assert_eq!(working.read("NOTES.md"), base.replace("five", "personal"));
+    p.git(&["switch", "-q", "main"]);
+
+    let peer = w.checkout(&url, "peer");
+    let remote = base.replace("one", "remote");
+    peer.write("notes/a.md", &remote);
+    peer.write("NOTES.md", &remote);
+    peer.write("notes/incoming.md", "created there");
+    peer.publish("update first lines");
+    p.folay(&["pull"]);
+    assert_eq!(p.read("notes/a.md"), remote.replace("five", "local"));
+    assert_eq!(p.read("NOTES.md"), remote.replace("five", "personal"));
+    assert_eq!(p.read("notes/incoming.md"), "created there");
+    assert_eq!(p.read("notes/new.md"), "created here");
+    assert_eq!(p.git(&["status", "--porcelain"]), "");
+
+    p.write("visible", "staged");
+    p.folay(&["git", "add", "visible"]);
+    p.folay(&["push"]);
+    peer.git(&["pull", "-q"]);
+    assert_eq!(peer.read("visible"), "staged");
+    assert_eq!(peer.read("notes/a.md"), remote);
+    assert!(!peer.exists("notes/new.md"));
+    p.folay(&["push"]);
+    peer.git(&["pull", "-q"]);
+    assert_eq!(peer.read("notes/a.md"), remote.replace("five", "local"));
+    assert_eq!(peer.read("NOTES.md"), remote.replace("five", "personal"));
+    assert_eq!(peer.read("notes/new.md"), "created here");
+    assert!(p.path().join("notes").is_symlink() && p.path().join("NOTES.md").is_symlink());
+}
+
 #[test]
 fn two_layers_hold_the_same_path() {
     let (w, p) = two(&[("A", "corp"), ("C", "1")], &[("A", "mine")]);

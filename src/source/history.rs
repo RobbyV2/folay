@@ -552,6 +552,17 @@ impl History {
         self.supplied.lock().is_ok_and(|paths| paths.contains(path))
     }
 
+    /// Git replaces the outermost directory link. Remembering its children would follow the link.
+    pub fn worktree_roots(&self, paths: BTreeSet<RelPath>) -> BTreeSet<RelPath> {
+        paths
+            .into_iter()
+            .map(|path| {
+                let link = path.folders().find(|dir| dir.join_to(&self.repo.work_tree).is_symlink());
+                link.unwrap_or(path)
+            })
+            .collect()
+    }
+
     pub(super) fn supply(&self, paths: BTreeSet<RelPath>) -> Result<()> {
         self.set_patterns(&paths.iter().map(|path| path.git_line() + "\n").collect::<String>())?;
         // Git cannot mark a path that is in a clash.
@@ -1094,7 +1105,8 @@ impl History {
             &filtered
         };
         let files = Files::open(&self.repo.work_tree)?;
-        let remembered = files.remember(&self.hidden_changes(target, new)? - &colliding)?;
+        let hidden = &self.hidden_changes(target, new)? - &colliding;
+        let remembered = files.remember(self.worktree_roots(hidden))?;
         let pre_head = self.commit_of("HEAD")?;
         // Git sets edits aside while it merges, and only those of files it knows.
         self.with_paths(&["add", "-f"], new)?;
@@ -1270,21 +1282,25 @@ impl History {
         let mut to_reset = BTreeSet::new();
         for path in paths {
             let full = self.full(path)?;
+            let hidden = self.kind == Kind::Inplace && !self.supplied(path);
             match self.read_stage_entry(path, stage)? {
                 Some((mode, object)) => {
                     self.run(&["update-index", "--add", "--cacheinfo", &format!("{mode},{object},{full}")])?;
-                    self.run(&["checkout-index", "-f", "--", full.as_str()])?;
-                    if unstage {
-                        to_reset.insert(path.clone());
+                    if hidden {
+                        self.mask(&BTreeSet::from([full]))?;
+                    } else {
+                        self.run(&["checkout-index", "-f", "--", full.as_str()])?;
                     }
                 }
                 None => {
                     self.run(&["update-index", "--force-remove", "--", full.as_str()])?;
-                    let _ = files.remove(&full);
-                    if unstage {
-                        to_reset.insert(path.clone());
+                    if !hidden {
+                        files.remove(&full)?;
                     }
                 }
+            }
+            if unstage {
+                to_reset.insert(path.clone());
             }
         }
         if !to_reset.is_empty() {
@@ -1382,14 +1398,20 @@ impl History {
                 sides.entry(path).or_default().push((mode, object));
             }
         }
+        let mut hidden = BTreeSet::new();
         for (path, versions) in sides {
             if let [(mode, object)] = versions.as_slice() {
                 self.run(&["update-index", "--add", "--cacheinfo", &format!("{mode},{object},{path}")])?;
                 if self.kind != Kind::Inplace {
                     self.run(&["checkout-index", "-f", "--", path])?;
+                } else if let Ok(path) = RelPath::parse(path)
+                    && !self.supplied(&path)
+                {
+                    hidden.insert(path);
                 }
             }
         }
+        self.mask(&hidden)?;
         if self.commit_of("MERGE_HEAD")?.is_some() && self.clashes()?.is_empty() {
             self.run(&["commit", "-q", "--no-edit"])?;
         }

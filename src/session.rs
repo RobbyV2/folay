@@ -14,8 +14,8 @@ use crate::git::Git;
 use crate::hide;
 use crate::path::RelPath;
 use crate::place::{self, Action, Step};
-use crate::plan::{self, CONFIG, Entry, Generator, LayerView, Link, Plan};
-use crate::project::{IndexMode, Project, ProjectLock};
+use crate::plan::{self, CONFIG, Entry, Generator, LayerView, Link, Plan, Root};
+use crate::project::{IndexMode, Project, ProjectLock, Tracked};
 use crate::source::{self, Opened, command};
 use crate::state::{Edit, Edited, Holder, Placed, State};
 use crate::status::{LayerStatus, Mark, PathStatus, Status};
@@ -45,6 +45,7 @@ pub struct Session {
     pub places: Places,
     pub config: Loaded,
     pub files: Files,
+    pub working: Option<Files>,
     pub state: State,
     pub plan: Plan,
     pub offers: Vec<Offer>,
@@ -68,7 +69,7 @@ pub struct Session {
     /// When set, `save_edits` does not auto-accept merged `folay.toml` files that arrived from a remote pull.
     pub skip_auto_accept: bool,
     can_link: Option<bool>,
-    pub tracked: BTreeMap<RelPath, IndexMode>,
+    pub tracked: Tracked,
     _lock: ProjectLock,
 }
 
@@ -111,6 +112,8 @@ impl Session {
         set: &[String],
         dry_run: bool,
     ) -> Result<Self> {
+        let actual = project.own.join("working");
+        let working = actual.try_exists()?.then(|| Files::open_below(&project.own, &actual, false)).transpose()?;
         let mut places = Places::of(&project)?;
         let copies = if dry_run { Some(tempfile::tempdir()?) } else { None };
         if let Some(copies) = &copies {
@@ -118,15 +121,16 @@ impl Session {
             places = Places::of(&project)?.with_copies(copies.path())?;
         }
         let mut session = Self {
-            config: Loaded::new(&places, set)?,
+            config: Loaded::default(),
             files: Files::open(&project.root)?,
+            working,
             state: State::load(&project)?,
             plan: Plan::default(),
             offers: Vec::new(),
             problems: BTreeMap::new(),
             blocked: BTreeSet::new(),
             skipped: BTreeSet::new(),
-            names: project.names(&git)?,
+            names: BTreeMap::new(),
             layers: BTreeMap::new(),
             failed: BTreeMap::new(),
             set: set.to_vec(),
@@ -135,13 +139,13 @@ impl Session {
             quiet: false,
             skip_auto_accept: false,
             can_link: None,
-            tracked: BTreeMap::new(),
+            tracked: Tracked::default(),
             git,
             project,
             places,
             _lock: lock,
         };
-        session.apply_config(None)?;
+        session.load()?;
         Ok(session)
     }
 
@@ -150,8 +154,7 @@ impl Session {
     }
 
     pub fn load(&mut self) -> Result<()> {
-        self.config = Loaded::new(&self.places, &self.set)?;
-        self.apply_config(None)
+        self.apply_config(None, None)
     }
 
     /// A settings change can bring additional layers through automatic approvals.
@@ -159,14 +162,13 @@ impl Session {
     pub fn load_settings(&mut self, registering: Option<&LayerName>) -> Result<()> {
         let unavailable =
             self.layers.iter().filter(|(_, layer)| layer.problem.is_some()).map(|(name, _)| name.clone()).collect();
-        self.config = Loaded::new(&self.places, &self.set)?;
-        if let Some(name) = registering {
-            ensure!(
-                self.config.order.contains(name),
-                "the effective stack excludes {name}, check folay config --origin stack"
-            );
+        self.apply_config(Some(&unavailable), registering)?;
+        // Git can't check ignore rules through a directory link. Keep the change provisional until
+        // Git has seen each newly protected file at its final location.
+        if !self.is_dry() && self.plan.protected.iter().any(|p| Root::find(&self.state.roots, p).is_some()) {
+            self.arrange_working()?;
+            hide::hide(&self.git, &self.project, &self.plan, &mut self.state)?;
         }
-        self.apply_config(Some(&unavailable))?;
         self.places.save_pending()
     }
 
@@ -203,9 +205,27 @@ impl Session {
     }
 
     /// Each round of approvals can introduce new layers and offers.
-    fn apply_config(&mut self, unavailable: Option<&BTreeSet<LayerName>>) -> Result<()> {
+    fn apply_config(
+        &mut self,
+        unavailable: Option<&BTreeSet<LayerName>>,
+        registering: Option<&LayerName>,
+    ) -> Result<()> {
+        // A checkout must save private edits even while the user is halfway through editing the config.
         self.tracked = self.project.tracked(&self.git)?;
+        if !self.is_dry() {
+            self.park_sparse()?;
+            self.finish_checkout()?;
+        }
+        self.names = self.project.names(&self.git)?;
+        self.config = Loaded::new(&self.places, &self.set)?;
+        if let Some(name) = registering {
+            ensure!(
+                self.config.order.contains(name),
+                "the effective stack excludes {name}, check folay config --origin stack"
+            );
+        }
         self.load_plan()?;
+        self.rejoin_files()?;
         loop {
             if let Some(known) = unavailable {
                 for (name, layer) in &self.layers {
@@ -233,11 +253,22 @@ impl Session {
                 break;
             }
         }
+        if !self.plan.roots.is_empty() {
+            let can_link = *self.can_link.get_or_insert_with(|| source::can_link(&self.project).unwrap_or(false));
+            ensure!(can_link, "private working links require symlinks, use copy or protected on this system");
+            self.check_working()?;
+        }
+        if !self.plan.sparse.is_empty() {
+            crate::sparse::check(&self.git, &self.project)?;
+        }
         if self.is_dry() {
             self.state.unignored = hide::unignored(&self.git, &self.project, &self.plan, &self.state)?;
         } else {
             self.remember_replacements(false)?;
             hide::hide(&self.git, &self.project, &self.plan, &mut self.state)?;
+            if !self.plan.sparse.is_empty() {
+                crate::auto::require_checkout(&self.git, &self.project)?;
+            }
             self.detach_unignored()?;
             self.supply()?;
             self.refresh_replaced()?;
@@ -396,11 +427,25 @@ impl Session {
                 name: name.clone(),
                 files,
                 write: layer.write,
-                appears: layer.appears,
+                place: layer.place,
                 access: layer.access.clone(),
             });
         }
         self.plan = plan::resolve(&stack, &self.config.config.paths, &self.config.config.provider, &self.tracked)?;
+        // A layer may drop a file while another branch takes ownership of the same name.
+        for path in self.state.placed.keys() {
+            if !self.plan.entries.contains_key(path)
+                && !self.state.replaced().contains(path)
+                && self.tracked.claims(path)
+            {
+                self.plan.left.insert(path.clone());
+            }
+        }
+        for path in self.state.roots.keys() {
+            if !self.plan.roots.contains_key(path) && self.tracked.claims(path) {
+                self.plan.parked.insert(path.clone());
+            }
+        }
         Ok(())
     }
 
@@ -460,7 +505,10 @@ impl Session {
     fn supply(&self) -> Result<()> {
         for (name, layer) in &self.layers {
             let own = self.plan.entries.iter().filter(|(path, entry)| {
-                !self.blocked.contains(*path) && entry.layers().is_some_and(|(from, _)| from == name)
+                !self.blocked.contains(*path)
+                    && matches!(entry, Entry::Separate { inplace: true, .. })
+                    && !self.plan.parked_path(path)
+                    && entry.layers().is_some_and(|(from, _)| from == name)
             });
             layer.source.supply(&own.map(|(path, _)| path.clone()).collect())?;
         }
@@ -539,6 +587,12 @@ impl Session {
     }
 
     fn settle_inner(&mut self, include_generated: bool) -> Result<()> {
+        let moved = self.arrange_working()?;
+        let sparse = self.sync_sparse()?;
+        if !self.is_dry() && (moved || sparse || self.state.protected != self.plan.protected) {
+            self.state.protected.clone_from(&self.plan.protected);
+            hide::hide(&self.git, &self.project, &self.plan, &mut self.state)?;
+        }
         let steps = self.steps();
         if self.is_dry() {
             if !self.quiet {
@@ -552,8 +606,18 @@ impl Session {
             return Ok(());
         }
         let releasing = steps.iter().any(|step| step.placed.is_none());
-        for (path, error) in place::apply(&self.files, &mut self.state, steps, self.quiet)? {
+        let (private, direct): (Vec<_>, Vec<_>) =
+            steps.into_iter().partition(|step| Root::find(&self.state.roots, &step.path).is_some());
+        for (path, error) in place::apply(&self.files, &mut self.state, direct, self.quiet)? {
             self.problems.insert(path.to_string(), format!("{error:#}"));
+        }
+        if let Some(working) = &self.working {
+            if !private.is_empty() {
+                for (path, error) in place::apply(working, &mut self.state, private, self.quiet)? {
+                    self.problems.insert(path.to_string(), format!("{error:#}"));
+                }
+            }
+            self.expose_working()?;
         }
         if include_generated {
             self.settle_generated()?;
@@ -561,7 +625,11 @@ impl Session {
 
         let given_back = self.state.replaced() - &self.plan.replaces;
         if !given_back.is_empty() {
-            let tracked: BTreeSet<_> = given_back.iter().filter(|p| self.tracked.contains_key(*p)).cloned().collect();
+            let tracked: BTreeSet<_> = given_back
+                .iter()
+                .filter(|path| self.tracked.entry(path).is_some_and(|(name, _)| name == *path))
+                .cloned()
+                .collect();
             for path in &tracked {
                 if let Some(on_disk) = self.files.read(path)?
                     && self.state.replacement(path)?.as_ref() != Some(&on_disk)
@@ -585,12 +653,15 @@ impl Session {
             }
         }
         self.remember_replacements(include_generated)?;
-        if releasing || !given_back.is_empty() || self.plan.entries.keys().any(|p| p.as_path().ends_with(".gitignore"))
+        if moved
+            || releasing
+            || !given_back.is_empty()
+            || self.plan.entries.keys().any(|p| p.as_path().ends_with(".gitignore"))
         {
             hide::hide(&self.git, &self.project, &self.plan, &mut self.state)?;
             self.detach_unignored()?;
         }
-        crate::auto::sync_hooks(&self.git, &self.project, &self.config)?;
+        crate::auto::sync_hooks(&self.git, &self.project, &self.config, !self.plan.sparse.is_empty())?;
         self.refresh_replaced()?;
         self.state.store()
     }
@@ -781,7 +852,10 @@ impl Session {
             Err(error) => return Err(error.into()),
         };
         if meta.as_ref().is_none_or(std::fs::Metadata::is_dir) {
-            ensure!(!self.tracked.keys().any(|child| child.is_below(path)), "{path} contains tracked project files");
+            ensure!(
+                !self.tracked.collisions(path).any(|child| child.is_below(path)),
+                "{path} contains tracked project files"
+            );
         }
         match meta {
             None => Ok(None),
@@ -825,6 +899,10 @@ impl Session {
 
     fn match_project_mode(&self, path: &RelPath, content: &mut Content, access: &Access) -> Result<()> {
         let Content::File { executable, .. } = content else {
+            ensure!(
+                !matches!(self.plan.root(path), Some((_, Root::File))),
+                "{path}: backed placement requires a regular file"
+            );
             ensure!(
                 !self.plan.replaces.contains(path) && !self.state.unignored.contains(path),
                 "{path}: git cannot filter a symlink"
@@ -880,13 +958,16 @@ impl Session {
         let hardlink_handles = self.hardlink_handles();
         // Removals run before writes so a removed symlink can never be traversed by a newly placed file.
         for (path, placed) in &self.state.placed {
+            if self.plan.parked_path(path) {
+                continue;
+            }
             match self.release_step(path, placed) {
                 Ok(step) => steps.extend(step),
                 Err(error) => problems.push((path.to_string(), format!("{error:#}"))),
             }
         }
         for (path, entry) in &self.plan.entries {
-            if self.blocked.contains(path) || matches!(entry, Entry::Generated { .. }) {
+            if self.blocked.contains(path) || self.plan.parked_path(path) || matches!(entry, Entry::Generated { .. }) {
                 continue;
             }
             match self.step(path, entry, &hardlink_handles) {
@@ -933,7 +1014,7 @@ impl Session {
             let mut safe = Vec::with_capacity(steps.len());
             for step in steps {
                 if let Some(target) = all_links.get(&step.path)
-                    && !crate::files::resolves_inside_with(&self.project.root, &step.path, target, &|rel| {
+                    && !self.safe_link(&step.path, target, &|rel| {
                         if let Some(t) = all_links.get(rel) {
                             crate::files::Hop::Link(t.clone())
                         } else if managed_files.contains(rel) {
@@ -1068,7 +1149,7 @@ impl Session {
             // A retiring provider removes its whole tree before these files are placed.
             let retiring =
                 path.folders().any(|dir| self.state.placed.get(&dir).is_some_and(|p| p.hash.starts_with("dir:")));
-            let on_disk = if retiring { None } else { self.files.read(path)? };
+            let on_disk = if retiring { None } else { self.disk(path).read(path)? };
             let unchanged = if custom_mode {
                 on_disk.as_ref().is_some_and(|disk| disk.bytes_hash() == content.bytes_hash())
             } else {
@@ -1121,9 +1202,10 @@ impl Session {
         }
         if !placed.hash.starts_with("dir:") && (self.has_custom_mode(path) || placed.custom_mode) {
             let expected = placed.hash.split_whitespace().next().unwrap_or(&placed.hash);
-            return self.files.bytes_hash_of(path).ok().flatten().is_some_and(|hash| hash == expected);
+            return self.disk(path).bytes_hash_of(path).ok().flatten().is_some_and(|hash| hash == expected);
         }
-        let hash = if placed.hash.starts_with("dir:") { self.path_fingerprint(path) } else { self.files.hash_of(path) };
+        let hash =
+            if placed.hash.starts_with("dir:") { self.path_fingerprint(path) } else { self.disk(path).hash_of(path) };
         hash.ok().flatten().is_some_and(|hash| placed.hash == hash)
     }
 
@@ -1178,7 +1260,7 @@ impl Session {
                     {
                         marks.push(Mark::Clash);
                     }
-                    if path.join_to(&self.project.root).symlink_metadata().is_err() {
+                    if path.join_to(self.disk(path).root()).symlink_metadata().is_err() {
                         marks.push(Mark::Missing);
                     }
                     let below = self.plan.below.get(path).cloned().unwrap_or_default();
@@ -1189,9 +1271,9 @@ impl Session {
                         edits: Some(edits.clone()),
                         generated: None,
                         place: if self.state.unignored.contains(path) {
-                            entry.place().without_link()
+                            self.plan.place(path, entry).without_link()
                         } else {
-                            entry.place()
+                            self.plan.place(path, entry)
                         },
                         marks,
                         below,

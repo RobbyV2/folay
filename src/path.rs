@@ -30,6 +30,10 @@ impl RelPath {
         self.0.match_indices('/').filter_map(|(end, _)| Some(Self(self.0.get(..end)?.to_owned())))
     }
 
+    pub fn folded(&self) -> Self {
+        Self(self.0.to_ascii_lowercase())
+    }
+
     pub fn is_below(&self, folder: &Self) -> bool {
         self.0.strip_prefix(&folder.0).is_some_and(|rest| rest.starts_with('/'))
     }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -6,50 +6,126 @@ use anyhow::{Result, bail};
 
 use crate::cli::Side;
 use crate::config::{read_or_empty, write_text};
-use crate::files::Content;
+use crate::files::{Content, Files};
 use crate::git::Git;
-use crate::path::RelPath;
-use crate::plan::Plan;
+use crate::path::{Pattern, RelPath};
+use crate::plan::{Link, Plan};
 use crate::project::Project;
 use crate::state::State;
 
 /// Protect both the current plan and any files that have yet to be withdrawn.
 pub fn hide(git: &Git, project: &Project, plan: &Plan, state: &mut State) -> Result<()> {
-    let mut lines = plan.rules.git_lines();
+    // Keep regular files protected until a change of placement actually takes effect.
+    let protected: BTreeSet<_> = paths(plan, state)
+        .filter(|p| {
+            !is_root(plan, state, p)
+                && !plan.replaces.contains(*p)
+                && (plan.protected.contains(*p) || state.protected.contains(*p))
+        })
+        .cloned()
+        .collect();
+    let mut lines = plan.rules.git_lines(plan, &protected);
+    for (text, pattern, active) in plan.rules.protected_rules() {
+        if active && !matches!(pattern, Pattern::Path(p) if protected.contains(p) || plan.left.contains(p)) {
+            lines.push(format!("{PROTECTED} {text}"));
+        }
+    }
     let mut seen: HashSet<String> = lines.iter().cloned().collect();
-    // Keep old placements protected until their removal or restoration has succeeded.
-    for path in plan.entries.keys().chain(state.placed.keys()) {
+    for path in paths(plan, state) {
+        if protected.contains(path) {
+            continue;
+        }
         let line = path.git_line();
         if seen.insert(line.clone()) {
             lines.push(line);
         }
     }
-    write_block(project, "exclude", lines)?;
-    let exposed = unignored(git, project, plan, state)?;
-    if state.unignored != exposed {
-        state.unignored = exposed;
-        state.store()?;
+    if !protected.is_empty() {
+        lines.push(PROTECTED.to_owned());
+        lines.extend(protected.iter().map(|path| format!("!{}", path.git_line())));
     }
-    let mut filtered = Vec::new();
-    for path in &(&plan.replaces | state.replaced()) | &state.unignored {
-        let quoted = path.git_line().replace('\\', "\\\\").replace('"', "\\\"");
-        filtered.push(format!("\"{quoted}\" filter=folay"));
-        if state.unignored.contains(&path) {
-            filtered.push(format!("\"{quoted}/**\" filter=folay"));
+    write_block(git, project, "exclude", lines)?;
+    let exposed = check(git, project, plan, state)?;
+    if let Some(path) = exposed.iter().find(|path| is_root(plan, state, path)) {
+        // A branch's .gitignore can expose existing links. Git never runs a clean filter on a symlink.
+        let files = Files::open(&project.root)?;
+        let working = project.own.join("working");
+        for root in state.roots.keys().filter(|p| exposed.contains(*p)) {
+            if files.shows(root, Link::Symlink, &root.join_to(&working)) {
+                files.remove(root)?;
+            }
+        }
+        bail!("{path}: Git cannot hide this link. Remove the exception in .gitignore or use copy placement");
+    }
+    if let Some(path) = protected.iter().find(|path| !exposed.contains(*path)) {
+        bail!("{path}: Git still ignores this protected file. Check its rules with git check-ignore -v -- {path}");
+    }
+    let mut filtered = BTreeSet::new();
+    filtered.extend(state.sparse.iter().map(|path| filter_line(&path.git_line())));
+    let mut rules = Vec::new();
+    for (text, pattern, active) in plan.rules.protected_rules() {
+        rules.push((text.to_owned(), active));
+        if active {
+            let mut line = pattern.git_line();
+            if matches!(pattern, Pattern::Folder(_)) {
+                line.push_str("**");
+            }
+            filtered.insert(filter_line(&line));
         }
     }
-    let in_use = write_block(project, "attributes", filtered)?;
+    if state.unignored != exposed || state.protected_rules != rules {
+        state.unignored = exposed;
+        state.protected_rules = rules;
+        state.store()?;
+    }
+    for path in &(&plan.replaces | state.replaced()) | &state.unignored {
+        if plan.parked_path(&path) {
+            continue;
+        }
+        filtered.insert(filter_line(&path.git_line()));
+        if state.unignored.contains(&path) && !protected.contains(&path) {
+            filtered.insert(filter_line(&format!("{}/**", path.git_line())));
+        }
+    }
+    let in_use = write_block(git, project, "attributes", filtered.into_iter().collect())?;
     set_filter(git, project, in_use)
 }
 
-/// Paths whose files git would show, because the project's own `.gitignore` outranks the exclude file.
+fn filter_line(line: &str) -> String {
+    let quoted = line.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{quoted}\" filter=folay")
+}
+
+fn is_root(plan: &Plan, state: &State, path: &RelPath) -> bool {
+    plan.roots.contains_key(path) || state.roots.contains_key(path)
+}
+
+/// Git sees a directory link as one file and refuses to inspect paths through it.
+/// Keep old placements covered until they have been withdrawn.
+fn paths<'a>(plan: &'a Plan, state: &'a State) -> impl Iterator<Item = &'a RelPath> {
+    let roots = !plan.roots.is_empty() || !state.roots.is_empty();
+    plan.entries.keys().chain(state.placed.keys()).chain(plan.roots.keys()).chain(state.roots.keys()).filter(
+        move |path| {
+            !plan.left.contains(*path)
+                && !plan.parked_path(path)
+                && (!roots || !path.folders().any(|p| is_root(plan, state, &p)))
+        },
+    )
+}
+
+/// A dry run leaves the current exclude block in place. Account for the proposed links and exceptions.
 pub fn unignored(git: &Git, project: &Project, plan: &Plan, state: &State) -> Result<BTreeSet<RelPath>> {
-    let hidden: BTreeSet<_> = plan
-        .entries
-        .keys()
-        .chain(state.placed.keys())
+    let mut shown = check(git, project, plan, state)?;
+    shown.retain(|path| !is_root(plan, state, path));
+    shown.extend(plan.protected.iter().cloned());
+    Ok(shown)
+}
+
+fn check(git: &Git, project: &Project, plan: &Plan, state: &State) -> Result<BTreeSet<RelPath>> {
+    let hidden: BTreeSet<_> = paths(plan, state)
         .filter(|path| {
-            !plan.replaces.contains(*path) && !state.replaced().contains(*path) && !plan.left.contains(*path)
+            !plan.replaces.contains(*path)
+                && (!state.replaced().contains(*path) || plan.protected.contains(*path) || is_root(plan, state, path))
         })
         .cloned()
         .collect();
@@ -69,9 +145,14 @@ pub fn unignored(git: &Git, project: &Project, plan: &Plan, state: &State) -> Re
     }
     let mut shown = BTreeSet::new();
     for path in hidden {
-        // The project's git does not look at paths it cannot answer for.
-        if ask(&format!("./{path}"))?.is_some_and(|ignored| ignored.is_empty()) {
-            shown.insert(path);
+        match ask(&format!("./{path}"))? {
+            Some(ignored) if ignored.is_empty() => {
+                shown.insert(path);
+            }
+            None if is_root(plan, state, &path) || plan.protected.contains(&path) => {
+                bail!("{path}: Git cannot check this path. Choose a path outside links and submodules");
+            }
+            _ => {}
         }
     }
     Ok(shown)
@@ -79,14 +160,12 @@ pub fn unignored(git: &Git, project: &Project, plan: &Plan, state: &State) -> Re
 
 /// Replaces this worktree's lines in a shared file of `.git/info`.
 /// Returns whether any worktree has lines in it.
-fn write_block(project: &Project, name: &str, block: Vec<String>) -> Result<bool> {
-    use crate::path::Pattern;
-
+fn write_block(git: &Git, project: &Project, name: &str, block: Vec<String>) -> Result<bool> {
     let file = project.common_dir.join("info").join(name);
     let old = read_or_empty(&file)?;
     let own = project.git_dir.strip_prefix(&project.common_dir).unwrap_or(Path::new("")).to_string_lossy();
     let mut lines = Vec::new();
-    let mut blocks = std::collections::BTreeMap::<_, Vec<String>>::new();
+    let mut blocks = BTreeMap::<_, Vec<String>>::new();
     let mut worktree = None;
     for line in old.lines() {
         if let Some(id) = line.strip_prefix(START) {
@@ -108,12 +187,19 @@ fn write_block(project: &Project, name: &str, block: Vec<String>) -> Result<bool
     // Git takes the last match. An exception in one worktree cannot unhide a file placed in another.
     let in_use = !blocks.is_empty();
     let exceptions = blocks.len() > 1 && blocks.values().flatten().any(|line| line.starts_with('!'));
+    if exceptions {
+        check_shared(&blocks, project.ignore_case(git)?)?;
+    }
     let mut exact = Vec::new();
+    let mut protected = Vec::new();
     for (id, block) in blocks {
         if exceptions {
-            let (paths, rules) = block.into_iter().partition(|line| {
+            let (paths, mut rules): (Vec<_>, Vec<_>) = block.into_iter().partition(|line| {
                 line.strip_prefix('/').is_some_and(|text| matches!(Pattern::parse(text), Ok(Pattern::Path(_))))
             });
+            if let Some(start) = rules.iter().position(|line| line == PROTECTED) {
+                append_block(&mut protected, id, rules.split_off(start));
+            }
             append_block(&mut lines, id, rules);
             append_block(&mut exact, id, paths);
         } else {
@@ -121,12 +207,67 @@ fn write_block(project: &Project, name: &str, block: Vec<String>) -> Result<bool
         }
     }
     lines.extend(exact);
+    lines.extend(protected);
     lines.push(String::new());
     let new = lines.join("\n");
     if new != old {
         write_text(&file, &new)?;
     }
     Ok(in_use)
+}
+
+/// A worktree must not hide another's protected name, including a file not yet discovered by folay.
+fn check_shared(blocks: &BTreeMap<&str, Vec<String>>, ignore_case: bool) -> Result<()> {
+    let parse = |text: &str| {
+        if ignore_case { Pattern::parse(&text.to_ascii_lowercase()) } else { Pattern::parse(text) }
+    };
+    for block in blocks.values() {
+        let rules = block.iter().filter_map(|s| s.strip_prefix(PROTECTED)?.strip_prefix(' '));
+        let files = block.iter().skip_while(|s| *s != PROTECTED).filter_map(|s| s.strip_prefix("!/"));
+        let visible = rules.chain(files).map(parse).collect::<Result<Vec<_>>>()?;
+        if visible.is_empty() {
+            continue;
+        }
+        let own: HashSet<_> = block.iter().collect();
+        for line in blocks.values().flatten().filter(|line| !own.contains(line)) {
+            let Some(text) = line.strip_prefix('/') else { continue };
+            let hidden = parse(text)?;
+            if visible.iter().any(|pattern| conflicts(&hidden, pattern)) {
+                bail!("{line}: worktrees share Git's exclude file. Choose the same protection in both worktrees");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn conflicts(hidden: &Pattern, visible: &Pattern) -> bool {
+    match (hidden, visible) {
+        (Pattern::Path(h) | Pattern::Folder(h), Pattern::Path(v) | Pattern::Folder(v)) => {
+            h == v || v.is_below(h) || visible.matches(h)
+        }
+        (_, Pattern::Path(v)) => hidden.matches(v) || v.folders().any(|folder| hidden.matches(&folder)),
+        (Pattern::Path(h) | Pattern::Folder(h), Pattern::Glob { text, .. }) => {
+            visible.matches(h) || may_overlap(&format!("{h}/**"), text)
+        }
+        (Pattern::Glob { text, .. }, Pattern::Folder(v)) => hidden.matches(v) || may_overlap(text, &format!("{v}/**")),
+        (Pattern::Glob { text: a, .. }, Pattern::Glob { text: b, .. }) => may_overlap(a, b),
+    }
+}
+
+/// Reject ambiguous overlaps. Distinct literal prefixes, suffixes or depths can prove two globs disjoint.
+fn may_overlap(a: &str, b: &str) -> bool {
+    fn bounds(pattern: &str) -> (&str, &str, usize) {
+        let prefix = pattern.split(['*', '?', '[', '\\']).next().unwrap_or_default();
+        let suffix = pattern.rsplit(['*', '?', ']', '\\']).next().unwrap_or_default();
+        let depth = if pattern.contains("**") { prefix } else { pattern };
+        (prefix, suffix, depth.matches('/').count())
+    }
+    let (pa, sa, da) = bounds(a);
+    let (pb, sb, db) = bounds(b);
+    (pa.starts_with(pb) || pb.starts_with(pa))
+        && (sa.ends_with(sb) || sb.ends_with(sa))
+        && (a.contains("**") || da >= db)
+        && (b.contains("**") || db >= da)
 }
 
 fn append_block(lines: &mut Vec<String>, id: &str, block: Vec<String>) {
@@ -139,6 +280,7 @@ fn append_block(lines: &mut Vec<String>, id: &str, block: Vec<String>) {
 
 const START: &str = "# folay start ";
 const END: &str = "# folay end ";
+const PROTECTED: &str = "# folay protected";
 
 /// Tells the project's git about the filter while a path uses it. Git stops if it is required and folay is missing.
 fn set_filter(git: &Git, project: &Project, in_use: bool) -> Result<()> {
@@ -171,15 +313,42 @@ pub fn filter(git: &Git, project: &Project, side: Side, path: &str) -> Result<()
     let output = match (side, state.replacement(&path)?) {
         (Side::Clean, Some(_)) => project.version(git, &path)?,
         (Side::Smudge, Some(Content::File { bytes, .. })) => bytes,
-        (Side::Clean, None)
-            if state.unignored.contains(&path) || path.folders().any(|folder| state.unignored.contains(&folder)) =>
-        {
+        (Side::Clean, None) if held_back(git, project, &state, &path)? => {
             bail!(
                 "{path} belongs to an overlay. To commit it to the project anyway: \
-             git -c filter.folay.required=false add {path}"
+             git -c filter.folay.required=false add -- {path}"
             )
         }
         _ => input,
     };
     Ok(std::io::stdout().write_all(&output)?)
+}
+
+/// A protected pattern also covers an untracked file created since the last folay command.
+/// Files tracked on this branch still belong to the project, even before folay runs again.
+fn held_back(git: &Git, project: &Project, state: &State, path: &RelPath) -> Result<bool> {
+    let ignore_case = project.ignore_case(git)?;
+    let contains = |paths: &BTreeSet<RelPath>, name: &RelPath| {
+        paths.contains(name) || ignore_case && paths.iter().any(|p| p.as_str().eq_ignore_ascii_case(name.as_str()))
+    };
+    if contains(&state.sparse, path) {
+        bail!("{path}: private working file. Run folay pull to finish switching branches");
+    }
+    let mut protected = contains(&state.protected, path);
+    if !protected {
+        let folded = ignore_case.then(|| path.folded());
+        let path = folded.as_ref().unwrap_or(path);
+        for (text, active) in state.protected_rules.iter().rev() {
+            let pattern = if ignore_case { Pattern::parse(&text.to_ascii_lowercase())? } else { Pattern::parse(text)? };
+            if pattern.matches(path) || !active && matches!(pattern, Pattern::Path(p) if path.is_below(&p)) {
+                protected = *active;
+                break;
+            }
+        }
+    }
+    if protected {
+        let spec = if ignore_case { format!(":(top,literal,icase){path}") } else { path.pathspec() };
+        return Ok(!project.tracked_paths(git, ignore_case, &[&spec])?.contains_key(path));
+    }
+    Ok(contains(&state.unignored, path) || path.folders().any(|folder| contains(&state.unignored, &folder)))
 }

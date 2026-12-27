@@ -44,26 +44,8 @@ impl Source for Folder {
 
     fn files(&self) -> Result<BTreeSet<RelPath>> {
         let mut files = BTreeSet::new();
-        if !self.is_there() {
-            return Ok(files);
-        }
-        let dir = self.open_dir(false)?;
-        let mut open = vec![None];
-        while let Some(folder) = open.pop() {
-            let prefix = folder.as_ref().map_or_else(String::new, |path| format!("{path}/"));
-            for entry in dir.entries(folder.as_ref())? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let Some(Ok(path)) = name.to_str().map(|name| RelPath::parse(&format!("{prefix}{name}"))) else {
-                    continue;
-                };
-                let kind = entry.file_type()?;
-                if kind.is_symlink() || kind.is_file() {
-                    files.insert(path);
-                } else if kind.is_dir() {
-                    open.push(Some(path));
-                }
-            }
+        if self.is_there() {
+            self.open_dir(false)?.collect(None, &mut files)?;
         }
         Ok(files)
     }

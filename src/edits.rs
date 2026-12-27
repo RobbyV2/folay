@@ -8,7 +8,7 @@ use crate::access::Access;
 use crate::config::{Conflict, LayerName, Rule};
 use crate::files::{self, Content};
 use crate::path::{Pattern, RelPath};
-use crate::plan::{CONFIG, Entry, Link};
+use crate::plan::{CONFIG, Entry, Link, Root};
 use crate::session::Session;
 use crate::state::{Base, Edit, Edited, Holder, OverrideBase, Placed};
 
@@ -21,10 +21,13 @@ impl Session {
         let mut retiring = BTreeSet::new();
         let placed = self.state.placed.keys().filter(|path| self.belongs(path));
         for path in self.plan.entries.keys().chain(placed).cloned().collect::<BTreeSet<_>>() {
-            if self.plan.is_generated(&path) || self.in_provider_tree(&path, &mut retiring)? {
+            if self.plan.parked_path(&path)
+                || self.plan.is_generated(&path)
+                || self.in_provider_tree(&path, &mut retiring)?
+            {
                 continue;
             }
-            let full = path.join_to(&self.project.root);
+            let full = path.join_to(self.disk(&path).root());
             if full.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink()) {
                 continue;
             }
@@ -74,7 +77,7 @@ impl Session {
 
     /// A link folay placed for an ordinary file is a terminal path, even when its bytes live in another checkout.
     pub fn link_stays_inside(&self, path: &RelPath, target: &Path) -> bool {
-        files::resolves_inside_with(&self.project.root, path, target, &|rel| {
+        self.safe_link(path, target, &|rel| {
             if let Some((Link::Symlink, file)) = self.state.placed.get(rel).and_then(|placed| placed.link.as_ref())
                 && self.files.shows(rel, Link::Symlink, file)
                 && self.project.root.join(file).symlink_metadata().is_ok_and(|meta| meta.is_file())
@@ -88,7 +91,7 @@ impl Session {
 
     /// What the user has at a path. A link into a layer stands for the file it leads to, also if it was moved there.
     pub fn found(&self, path: &RelPath) -> Result<Option<Content>> {
-        let content = self.files.read(path)?;
+        let content = self.disk(path).read(path)?;
         let Some(Content::Link(text)) = &content else { return Ok(content) };
         for (origin, placed) in &self.state.placed {
             if let Some((Link::Symlink, target)) = &placed.link
@@ -432,18 +435,26 @@ impl Session {
     /// Files in the folders of the overlay that no layer has. A file its layer dropped is not new.
     fn save_new_files(&mut self, retiring: &mut BTreeSet<RelPath>) -> Result<bool> {
         let open: Vec<_> = self.plan.rules.open().map(Pattern::pathspec).collect();
-        let (files, repositories) = self.project.untracked(&self.git, &open)?;
+        let (mut files, repositories) = self.project.untracked(&self.git, &open)?;
+        self.working_files(&mut files)?;
         self.skipped = repositories;
         let mut changed = false;
         for path in files {
-            if self.plan.entries.contains_key(&path)
+            if self.blocked.contains(&path)
+                || self.plan.entries.contains_key(&path)
                 || self.state.placed.get(&path).is_some_and(|placed| self.is_ours(&path, placed))
             {
                 continue;
             }
-            let Some(name) = self.plan.edits_for_new(&path).cloned() else {
-                continue;
+            // A layer default can change before the first scan of a newly created file.
+            let target = if !self.plan.parked_path(&path)
+                && matches!(Root::find(&self.state.roots, &path), Some((_, Root::Directory)))
+            {
+                self.plan.target(&path)
+            } else {
+                self.plan.edits_for_new(&path)
             };
+            let Some(name) = target.cloned() else { continue };
             if self.in_provider_tree(&path, retiring)? {
                 continue;
             }
@@ -486,6 +497,9 @@ impl Session {
         for name in self.config.order.clone() {
             let holder = self.holder(&name)?.clone();
             for path in self.state.edits(&holder).map(|(path, _)| path.clone()).collect::<Vec<_>>() {
+                if self.plan.parked_path(&path) {
+                    continue;
+                }
                 let Some(edited) = self.state.edited(&holder, &path)? else { continue };
                 let layer = self.layer(&name)?;
                 let now = match layer.source.read(&path) {
@@ -518,7 +532,7 @@ impl Session {
                     }
                 } else if !is_generated
                     && !self.state.replaced().contains(&path)
-                    && self.files.read(&path)?.as_ref() == Some(&content)
+                    && self.disk(&path).read(&path)?.as_ref() == Some(&content)
                 {
                     self.state.forget(&holder, &path)?;
                     self.state.placed.remove(&path);
@@ -545,6 +559,9 @@ impl Session {
         let holder = self.holder(name)?.clone();
         let edits: Vec<_> = self.state.edits(&holder).map(|(path, edit)| (path.clone(), edit.clone())).collect();
         for (path, edit) in edits {
+            if self.plan.parked_path(&path) {
+                continue;
+            }
             let now = match self.layer(name)?.source.read(&path) {
                 Ok(now) => now,
                 Err(error) => {

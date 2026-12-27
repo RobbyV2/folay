@@ -222,13 +222,17 @@ impl From<CommandsText> for Commands {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Place {
     Inplace,
     Symlink,
     Hardlink,
     Copy,
+    Directory,
+    Backed,
+    Sparse,
+    Protected,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -242,7 +246,10 @@ pub enum Conflict {
 
 impl Place {
     pub fn without_link(self) -> Self {
-        if self == Self::Inplace { self } else { Self::Copy }
+        match self {
+            Self::Symlink | Self::Hardlink => Self::Copy,
+            place => place,
+        }
     }
 }
 
@@ -253,6 +260,10 @@ impl fmt::Display for Place {
             Self::Symlink => "symlink",
             Self::Hardlink => "hardlink",
             Self::Copy => "copy",
+            Self::Directory => "directory",
+            Self::Backed => "backed",
+            Self::Sparse => "sparse",
+            Self::Protected => "protected",
         })
     }
 }
@@ -599,6 +610,7 @@ impl Places {
 }
 
 /// Every place merged, later ones over earlier ones.
+#[derive(Default)]
 pub struct Loaded {
     pub config: Config,
     /// The stack without what layers bring along.

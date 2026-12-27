@@ -26,13 +26,15 @@ use crate::source::PullMode;
 pub enum HookEvent {
     Checkout,
     Commit,
+    Merge,
 }
 
 impl HookEvent {
-    fn trigger(self) -> Trigger {
+    fn trigger(self) -> Option<Trigger> {
         match self {
-            Self::Checkout => Trigger::Checkout,
-            Self::Commit => Trigger::Commit,
+            Self::Checkout => Some(Trigger::Checkout),
+            Self::Commit => Some(Trigger::Commit),
+            Self::Merge => None,
         }
     }
 
@@ -40,6 +42,7 @@ impl HookEvent {
         match self {
             Self::Checkout => "post-checkout",
             Self::Commit => "post-commit",
+            Self::Merge => "post-merge",
         }
     }
 
@@ -47,6 +50,7 @@ impl HookEvent {
         match self {
             Self::Checkout => "checkout",
             Self::Commit => "commit",
+            Self::Merge => "merge",
         }
     }
 }
@@ -66,10 +70,10 @@ pub enum ServiceAction {
 
 const HOOK_START: &str = "# folay start";
 const HOOK_END: &str = "# folay end";
-const HOOKS: [HookEvent; 2] = [HookEvent::Checkout, HookEvent::Commit];
+const HOOKS: [HookEvent; 3] = [HookEvent::Checkout, HookEvent::Commit, HookEvent::Merge];
 
 fn needs_hook(loaded: &Loaded, event: HookEvent) -> bool {
-    let trigger = event.trigger();
+    let Some(trigger) = event.trigger() else { return false };
     loaded.order.iter().any(|name| {
         loaded
             .config
@@ -81,30 +85,69 @@ fn needs_hook(loaded: &Loaded, event: HookEvent) -> bool {
 
 /// Keeps the project's git hooks aligned with the `pull`/`push` triggers in `loaded`.
 /// Uses git 2.54+ config-based hooks when available, falling back to marked lines in `.git/hooks/`.
-pub fn sync_hooks(git: &Git, project: &Project, loaded: &Loaded) -> Result<()> {
+pub fn sync_hooks(git: &Git, project: &Project, loaded: &Loaded, sparse: bool) -> Result<()> {
+    if sparse || sparse_elsewhere(project)? {
+        return Ok(());
+    }
     let program = files::current_exe_quoted()?;
+    let hooks = hooks_dir(git, project)?;
     for event in HOOKS {
         let want = needs_hook(loaded, event);
         let command = format!("{program} hook {}", event.name());
-        if git.has_config_hooks() {
-            sync_config_hook(git, project, event, want, &command)?;
-            if let Err(err) = sync_file_hook(git, project, event, false, &command) {
+        if git.has_config_hooks() && event != HookEvent::Merge {
+            sync_config_hook(git, project, event, want.then_some(&command))?;
+            if let Some(hooks) = &hooks
+                && let Err(err) = file_hook(hooks, event, None, false).and_then(HookEdit::apply)
+            {
                 eprintln!("folay: could not clean legacy hook: {err:#}");
             }
-        } else {
-            sync_file_hook(git, project, event, want, &command)?;
+        } else if let Some(hooks) = &hooks {
+            file_hook(hooks, event, want.then_some(&command), false)?.apply()?;
         }
     }
     Ok(())
 }
 
-fn sync_config_hook(git: &Git, project: &Project, event: HookEvent, want: bool, command: &str) -> Result<()> {
+/// Editors may use a different Git from the terminal. Every supported version runs file hooks.
+/// Check all three before installing any, so an incompatible hook leaves the others untouched.
+pub fn require_checkout(git: &Git, project: &Project) -> Result<()> {
+    let hooks = hooks_dir(git, project)?
+        .context("sparse placement requires local hooks. Check core.hooksPath and .git/hooks")?;
+    let program = files::current_exe_quoted()?;
+    let mut edits = Vec::new();
+    for event in HOOKS {
+        let command = format!("{program} hook {}", event.name());
+        edits.push(file_hook(&hooks, event, Some(&command), true)?);
+    }
+    for edit in edits {
+        edit.apply()?;
+    }
+    if git.has_config_hooks() {
+        let mut repo = project.repo();
+        repo.env.insert("LC_ALL".to_owned(), "C".to_owned());
+        for event in HOOKS {
+            let hook = event.git_event();
+            let hooks = git.ask(&repo, &["hook", "list", "-z", hook])?;
+            anyhow::ensure!(
+                hooks.is_some_and(|names| names.split('\0').any(|name| name == "hook from hookdir")),
+                "sparse placement requires an active local {hook} hook"
+            );
+        }
+    }
+    // A previous trigger may already have registered a config hook.
+    for event in [HookEvent::Checkout, HookEvent::Commit] {
+        sync_config_hook(git, project, event, None)?;
+    }
+    Ok(())
+}
+
+fn sync_config_hook(git: &Git, project: &Project, event: HookEvent, command: Option<&str>) -> Result<()> {
     let repo = project.repo();
     let section = format!("hook.folay-{}", event.name());
     let cmd_key = format!("{section}.command");
     let event_key = format!("{section}.event");
     let existing = git.ask(&repo, &["config", "--local", "--get", &cmd_key])?;
-    if want {
+    if let Some(command) = command {
         if existing.as_deref() != Some(command)
             || git.ask(&repo, &["config", "--local", "--get", &event_key])?.as_deref() != Some(event.git_event())
         {
@@ -112,34 +155,64 @@ fn sync_config_hook(git: &Git, project: &Project, event: HookEvent, want: bool, 
             git.run(&repo, &["config", "--local", &cmd_key, command])?;
         }
     } else if existing.is_some() {
-        let _ = git.try_run(&repo, &["config", "--local", "--remove-section", &section]);
+        git.run(&repo, &["config", "--local", "--remove-section", &section])?;
     }
     Ok(())
 }
 
-fn sync_file_hook(git: &Git, project: &Project, event: HookEvent, want: bool, command: &str) -> Result<()> {
-    // If another tool owns the hooks folder, leave it alone; `folay watch` detects branch and commit changes.
-    if git.ask(&project.repo(), &["config", "--get", "core.hooksPath"])?.is_some() {
-        return Ok(());
+enum HookEdit {
+    Keep,
+    Remove(PathBuf),
+    Write(PathBuf, String, bool),
+}
+
+impl HookEdit {
+    fn apply(self) -> Result<()> {
+        match self {
+            Self::Keep => Ok(()),
+            Self::Remove(file) => fs::remove_file(&file).with_context(|| format!("cannot remove {}", file.display())),
+            Self::Write(file, body, enable) => {
+                write_text(&file, &body)?;
+                if enable {
+                    make_executable(&file)?;
+                }
+                Ok(())
+            }
+        }
     }
-    let file = project.common_dir.join("hooks").join(event.git_event());
-    let warn_skip = || {
-        eprintln!(
-            "folay: leaving existing hook {} untouched; run `folay watch` for automatic triggers",
-            file.display()
-        );
+}
+
+/// If another tool owns the hooks folder, leave it alone.
+fn hooks_dir(git: &Git, project: &Project) -> Result<Option<PathBuf>> {
+    let hooks = project.common_dir.join("hooks");
+    if hooks.is_symlink() || git.ask(&project.repo(), &["config", "--get", "core.hooksPath"])?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(hooks))
+}
+
+fn file_hook(hooks: &Path, event: HookEvent, command: Option<&str>, required: bool) -> Result<HookEdit> {
+    let want = command.is_some();
+    let file = hooks.join(event.git_event());
+    let cannot_take = |reason: &str| -> Result<HookEdit> {
+        if required {
+            anyhow::bail!("sparse placement requires the hook at {}: {reason}", file.display());
+        }
+        if want {
+            eprintln!(
+                "folay: leaving existing hook {} untouched. Run `folay watch` for automatic triggers",
+                file.display()
+            );
+        }
+        Ok(HookEdit::Keep)
     };
     let existing_meta = file.symlink_metadata().ok();
-    if existing_meta.as_ref().is_some_and(fs::Metadata::is_symlink) {
-        if want {
-            warn_skip();
-        }
-        return Ok(());
+    if existing_meta.as_ref().is_some_and(|meta| !meta.is_file()) {
+        return cannot_take("the path is not a regular file");
     }
     #[cfg(unix)]
     if want && existing_meta.as_ref().is_some_and(|meta| !is_executable(&meta.permissions())) {
-        warn_skip();
-        return Ok(());
+        return cannot_take("the existing hook is not executable");
     }
     let raw = match fs::read(&file) {
         Ok(bytes) => bytes,
@@ -147,20 +220,16 @@ fn sync_file_hook(git: &Git, project: &Project, event: HookEvent, want: bool, co
         Err(err) => return Err(err).with_context(|| format!("cannot read {}", file.display())),
     };
     if !want && !raw.windows(HOOK_START.len()).any(|window| window == HOOK_START.as_bytes()) {
-        return Ok(());
+        return Ok(HookEdit::Keep);
     }
     let Ok(old) = String::from_utf8(raw) else {
-        if want {
-            warn_skip();
-        }
-        return Ok(());
+        return cannot_take("the existing hook is not text");
     };
     if want && !old.is_empty() && !is_shell_hook(&old) {
-        warn_skip();
-        return Ok(());
+        return cannot_take("the existing hook is not a shell script");
     }
     if !want && !old.lines().any(|line| line == HOOK_START) {
-        return Ok(());
+        return Ok(HookEdit::Keep);
     }
     let mut body = String::new();
     let mut inside = false;
@@ -168,19 +237,15 @@ fn sync_file_hook(git: &Git, project: &Project, event: HookEvent, want: bool, co
         match line.trim_end_matches(['\r', '\n']) {
             HOOK_START if !inside => inside = true,
             HOOK_END if inside => inside = false,
-            HOOK_START | HOOK_END => {
-                warn_skip();
-                return Ok(());
-            }
+            HOOK_START | HOOK_END => return cannot_take("the existing folay hook block is malformed"),
             _ if !inside => body.push_str(line),
             _ => {}
         }
     }
     if inside {
-        warn_skip();
-        return Ok(());
+        return cannot_take("the existing folay hook block is incomplete");
     }
-    if want {
+    if let Some(command) = command {
         if body.is_empty() {
             body.push_str("#!/bin/sh\n");
         }
@@ -195,15 +260,28 @@ fn sync_file_hook(git: &Git, project: &Project, event: HookEvent, want: bool, co
         };
         body.insert_str(at, &format!("{HOOK_START}\n{command} \"$@\" || :\n{HOOK_END}\n"));
     } else if body.is_empty() || body == "#!/bin/sh\n" {
-        return fs::remove_file(&file).with_context(|| format!("cannot remove {}", file.display()));
+        return Ok(HookEdit::Remove(file));
     }
-    if body != old {
-        write_text(&file, &body)?;
-        if want {
-            make_executable(&file)?;
+    Ok(if body == old { HookEdit::Keep } else { HookEdit::Write(file, body, want) })
+}
+
+/// Hook definitions are shared even when sparse placement is active in just one worktree.
+fn sparse_elsewhere(project: &Project) -> Result<bool> {
+    if project.git_dir != project.common_dir && crate::sparse::active(&project.common_dir)? {
+        return Ok(true);
+    }
+    let dirs = match fs::read_dir(project.common_dir.join("worktrees")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    for dir in dirs {
+        let dir = dir?;
+        if dir.file_type()?.is_dir() && dir.path() != project.git_dir && crate::sparse::active(&dir.path())? {
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn is_shell_hook(content: &str) -> bool {
@@ -250,7 +328,7 @@ fn make_executable(_: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Runs when a git hook fires (`folay hook checkout|commit [git args...]`).
+/// Runs when a git hook fires (`folay hook checkout|commit|merge [git args...]`).
 #[allow(clippy::unnecessary_wraps)]
 pub fn run_hook(cli: &Cli, event: HookEvent, args: &[String]) -> Result<()> {
     if cli.dry_run {
@@ -272,10 +350,13 @@ fn run_hook_at(folder: &Path, set: &[String], event: HookEvent, args: &[String])
 }
 
 fn run_hook_inner(folder: &Path, set: &[String], event: HookEvent) -> Result<()> {
+    if event == HookEvent::Merge && !crate::sparse::active(&Project::find(&Git::find()?, folder)?.git_dir)? {
+        return Ok(());
+    }
     let mut session = Session::open_at(folder, set, false)?;
     let trigger = event.trigger();
-    let pull_layers = layers_with(&session.config, |l| l.pull.contains(&trigger));
-    let push_layers = layers_with(&session.config, |l| l.push.contains(&trigger));
+    let pull_layers = layers_with(&session.config, |l| trigger.as_ref().is_some_and(|t| l.pull.contains(t)));
+    let push_layers = layers_with(&session.config, |l| trigger.as_ref().is_some_and(|t| l.push.contains(t)));
     if !pull_layers.is_empty() {
         session.pull_with_mode(&pull_layers, PullMode::Auto)?;
     }
@@ -443,7 +524,7 @@ struct WatchedProject {
     git_dir: PathBuf,
     common_dir: PathBuf,
     shared_dir: PathBuf,
-    layers_dir: PathBuf,
+    own: PathBuf,
     hooks: Vec<HookEvent>,
     head_pending: bool,
     head: Head,
@@ -517,7 +598,7 @@ impl WatchedProject {
         }
         let mut new_watched: BTreeSet<PathBuf> =
             pull_sources.keys().chain(push_sources.iter()).filter(|p| !p.starts_with(root)).cloned().collect();
-        // A linked worktree keeps its HEAD, shared refs, config and layers outside the project.
+        // Watching the linked worktree's Git directory also covers its private working files.
         if !project.git_dir.starts_with(root) {
             for dir in [project.git_dir, project.common_dir.join("refs"), project.shared] {
                 if dir.is_dir() {
@@ -582,7 +663,6 @@ fn refresh_projects(
         let head = read_head(git, &root, &project.git_dir);
         let tx_clone = tx.clone();
         let root_clone = root.clone();
-        let layers_dir = project.own.join("layers");
         let forward = move |event| {
             let _ = tx_clone.send((root_clone.clone(), event));
         };
@@ -608,7 +688,7 @@ fn refresh_projects(
             git_dir: project.git_dir,
             common_dir: project.common_dir,
             shared_dir: project.shared,
-            layers_dir,
+            own: project.own,
             hooks: Vec::new(),
             head_pending: false,
             head,
@@ -681,7 +761,7 @@ fn handle_watch_event(
     if handled_external {
         return;
     }
-    if touches_project_worktree(root, &event.paths) || touches_layer_files(&proj.layers_dir, &event.paths) {
+    if touches_project_worktree(root, &event.paths) || touches_private_files(&proj.own, &event.paths) {
         proj.mark_dirty(now);
     } else if touches_git_refs(root, &proj.git_dir, &proj.common_dir, &event.paths) {
         proj.head_pending = true;
@@ -800,8 +880,9 @@ fn hook_installed(git: &Git, root: &Path, common_dir: &Path, event: HookEvent) -
     let repo = crate::git::Repo::at(root);
     if git.has_config_hooks() {
         let key = format!("hook.folay-{}.event", event.name());
-        return git.ask(&repo, &["config", "--local", "--get", &key]).ok().flatten().as_deref()
-            == Some(event.git_event());
+        if git.ask(&repo, &["config", "--local", "--get", &key]).ok().flatten().as_deref() == Some(event.git_event()) {
+            return true;
+        }
     }
     if git.ask(&repo, &["config", "--get", "core.hooksPath"]).ok().flatten().is_some() {
         return false;
@@ -855,15 +936,20 @@ fn touches_shared_config(shared_dir: &Path, paths: &[PathBuf]) -> bool {
     paths.iter().any(|path| path == &config || path.starts_with(&accepted))
 }
 
-fn touches_layer_files(layers_dir: &Path, paths: &[PathBuf]) -> bool {
+/// Only edits to working files count. Recording an edit under saved/ or rewriting state must not trigger another save.
+fn touches_private_files(own: &Path, paths: &[PathBuf]) -> bool {
     paths.iter().any(|path| {
-        let Ok(rel) = path.strip_prefix(layers_dir) else { return false };
-        let mut comps = rel.components();
+        let Ok(rel) = path.strip_prefix(own) else { return false };
+        if let Ok(file) = rel.strip_prefix("working") {
+            return file.file_name().is_some() && !file.components().any(|c| c.as_os_str() == ".git");
+        }
+        let Ok(layer) = rel.strip_prefix("layers") else { return false };
+        let mut comps = layer.components();
         let Some(std::path::Component::Normal(layer_name)) = comps.next() else { return false };
         let rest = comps.as_path();
         rest.file_name().is_some_and(|name| name != "folay.lock")
             && !rest.components().any(|c| c.as_os_str() == ".git")
-            && layers_dir.join(layer_name).join(".git").exists()
+            && own.join("layers").join(layer_name).join(".git").exists()
     })
 }
 
@@ -1183,6 +1269,18 @@ pub fn service(_: &Cli, _: &ServiceAction) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_edits_exclude_watchers_own_writes_and_other_worktrees() {
+        let own = Path::new("repo/.git/worktrees/other/folay");
+        let edited = |path: &str| touches_private_files(own, &[own.join(path)]);
+        assert!(edited("working/notes/A"));
+        assert!(edited("working/folay.lock"));
+        for path in ["state.json", "lock", "saved/mine/A", "working", "working/sub/.git/index"] {
+            assert!(!edited(path), "{path}");
+        }
+        assert!(!touches_private_files(own, &[PathBuf::from("repo/.git/folay/working/A")]));
+    }
 
     #[test]
     fn parses_triggers_and_intervals() {

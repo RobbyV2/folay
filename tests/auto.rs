@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,9 +19,15 @@ fn wait_until(mut check: impl FnMut() -> bool) -> bool {
 struct Watcher(std::process::Child);
 
 impl Watcher {
+    fn records(p: &Dir) -> PathBuf {
+        let git = p.path().join(".git");
+        let git = if git.is_file() { PathBuf::from(p.git(&["rev-parse", "--absolute-git-dir"])) } else { git };
+        git.join("folay")
+    }
+
     fn start(p: &Dir, paths: &[&str]) -> Self {
         // Wait for the first observed edit, since Git startup time varies across systems.
-        let state = p.path().join(".git/folay/state.json");
+        let state = Self::records(p).join("state.json");
         let modified = || fs::metadata(&state).and_then(|m| m.modified()).ok();
         let before = modified();
         let mut watcher = Self(p.spawn_folay(&[&["watch", "--debounce-ms", "100"][..], paths].concat(), &[]));
@@ -48,7 +55,16 @@ impl Watcher {
     }
 
     fn idle(p: &Dir) -> bool {
-        fs::File::options().write(true).open(p.path().join(".git/folay/lock")).is_ok_and(|file| file.try_lock().is_ok())
+        fs::File::options().write(true).open(Self::records(p).join("lock")).is_ok_and(|file| file.try_lock().is_ok())
+    }
+
+    fn saved(p: &Dir, path: &str, text: &str) -> bool {
+        let records = Self::records(p);
+        let state: serde_json::Value = serde_json::from_slice(&fs::read(records.join("state.json")).unwrap()).unwrap();
+        state["saved"].as_object().unwrap().iter().any(|(holder, edits)| {
+            edits[path]["changed"].is_object()
+                && fs::read_to_string(records.join("saved").join(holder).join(path)).ok().as_deref() == Some(text)
+        })
     }
 }
 
@@ -123,6 +139,75 @@ fn checkout_runs_alongside_a_shell_hook_that_exits_and_restores_its_body() {
 }
 
 #[test]
+fn sparse_merge_parks_atomic_saves_without_triggering_a_push() {
+    let w = World::new();
+    let src = w.folder("mine", &[("A", "original")]);
+    let p = w.project("app");
+    p.git(&["switch", "-qc", "team"]);
+    p.write("A", "project");
+    p.git(&["add", "A"]);
+    p.git(&["commit", "-qm", "team"]);
+    p.git(&["switch", "-q", "main"]);
+    p.git(&["branch", "base"]);
+
+    p.local("stack = ['mine']\n[layer.mine]\nfrom = '../mine'\nplace = 'sparse'\npush = ['checkout', 'commit']\n");
+    p.folay(&["pull"]);
+    p.replace("A", "atomic");
+    p.git(&["merge", "--ff-only", "team"]);
+    assert_eq!(p.read("A"), "project");
+    assert_eq!(src.read("A"), "original");
+    assert_eq!(p.git(&["status", "--porcelain"]), "");
+    p.git(&["switch", "-q", "base"]);
+    assert_eq!(p.read("A"), "atomic");
+    assert_eq!(src.read("A"), "atomic");
+    p.replace("A", "another edit");
+    p.git(&["commit", "--allow-empty", "-qm", "trigger"]);
+    assert_eq!(src.read("A"), "another edit");
+}
+
+#[test]
+fn sparse_keeps_file_hooks_until_the_last_worktree_stops_using_them() {
+    let w = World::new();
+    w.folder("mine", &[("A", "original")]);
+    let p = w.project("app");
+    p.local("stack = ['mine']\n[layer.mine]\nfrom = '../mine'\nplace = 'sparse'\n");
+    p.folay(&["pull"]);
+    p.git(&["worktree", "add", "-q", "-b", "other", "../linked"]);
+    let linked = p.at("../linked");
+    assert!(linked.path().join("A").is_symlink());
+    let hooks = [".git/hooks/post-checkout", ".git/hooks/post-merge", ".git/hooks/post-commit"];
+    // Older Git versions bundled in editors ignore config-based hooks.
+    let copy = ["-c", "layer.mine.place=copy", "pull"];
+    p.folay(&copy);
+    for hook in hooks {
+        assert!(p.read(hook).contains("# folay start"));
+    }
+    assert!(!p.read(".git/config").contains("[hook \"folay-"));
+    linked.folay(&copy);
+    for hook in hooks {
+        assert!(!p.exists(hook));
+    }
+}
+
+#[test]
+fn sparse_refuses_custom_hook_paths_and_incompatible_hooks_before_installing_any() {
+    let w = World::new();
+    w.folder("mine", &[("A", "private")]);
+    let p = w.project("app");
+    let clone = ["clone", "../mine", "--place", "sparse"];
+    p.git(&["config", "core.hooksPath", "custom"]);
+    assert!(p.folay_fails(&clone).contains("core.hooksPath"));
+    p.git(&["config", "--unset", "core.hooksPath"]);
+    let foreign = "#!/usr/bin/python3\nprint('merged')\n";
+    p.write(".git/hooks/post-merge", foreign);
+    assert!(p.folay_fails(&clone).contains("post-merge"));
+    assert_eq!(p.read(".git/hooks/post-merge"), foreign);
+    for file in ["A", ".git/hooks/post-checkout", ".git/hooks/post-commit", ".git/info/sparse-checkout"] {
+        assert!(!p.exists(file));
+    }
+}
+
+#[test]
 fn auto_pull_clash_is_undone_and_reported_by_status() {
     let w = World::new();
     let url = w.remote("ov", &[("NOTES.md", "base\n")]);
@@ -169,13 +254,7 @@ fn watch_saves_edits_separately_from_pushing_and_auto_pushes_on_change() {
 
     let watcher = Watcher::start(&p, &[]);
     p.write("NOTES.md", "typed before switch\n");
-    let saved = wait_until(|| {
-        let state: serde_json::Value = serde_json::from_str(&p.read(".git/folay/state.json")).unwrap();
-        state["saved"].as_object().unwrap().iter().any(|(holder, edits)| {
-            edits["NOTES.md"]["changed"].is_object()
-                && p.read(&format!(".git/folay/saved/{holder}/NOTES.md")) == "typed before switch\n"
-        })
-    });
+    let saved = wait_until(|| Watcher::saved(&p, "NOTES.md", "typed before switch\n"));
     assert!(saved, "watch did not save edit in time");
 
     // No pull or push triggers. The watcher alone restores the local edit.
@@ -204,6 +283,74 @@ fn watch_saves_edits_separately_from_pushing_and_auto_pushes_on_change() {
         check.read("NOTES.md") == "auto-pushed\n"
     });
     assert!(pushed, "watch did not push on change");
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_saves_directory_edits_and_restores_them_after_checkout() {
+    let w = World::new();
+    let src = w.folder("mine", &[("notes/A", "original")]);
+    let p = w.project("app");
+    p.git(&["switch", "-qc", "theirs"]);
+    p.write("notes/A", "project");
+    p.git(&["add", "notes/A"]);
+    p.git(&["commit", "-qm", "project notes"]);
+    p.git(&["switch", "-q", "main"]);
+    p.local(
+        "stack = ['mine']\n[layer.mine]\nfrom = '../mine'\nplace = 'copy'\n\
+         [paths]\n'notes/' = { place = 'directory' }\n",
+    );
+    p.folay(&["pull"]);
+    let notes = p.path().join("notes");
+    assert!(notes.is_symlink());
+    let _watcher = Watcher::start(&p, &[]);
+    p.write("notes/A", "private");
+    assert!(wait_until(|| Watcher::saved(&p, "notes/A", "private") && Watcher::idle(&p)));
+    assert_eq!(src.read("notes/A"), "original");
+
+    let state = Watcher::records(&p).join("state.json");
+    let modified = || fs::metadata(&state).unwrap().modified().unwrap();
+    let before = modified();
+    p.git(&["switch", "-q", "theirs"]);
+    assert!(wait_until(|| modified() != before && Watcher::idle(&p)));
+    assert!(!notes.is_symlink());
+    assert_eq!(p.read("notes/A"), "project");
+    p.git(&["switch", "-q", "main"]);
+    assert!(wait_until(|| {
+        notes.is_symlink()
+            && fs::read_to_string(notes.join("A")).ok().as_deref() == Some("private")
+            && Watcher::idle(&p)
+    }));
+    assert_eq!(src.read("notes/A"), "original");
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_pushes_backed_files_and_new_directory_entries_from_a_linked_worktree() {
+    let w = World::new();
+    let src = w.folder("mine", &[("A", "original"), ("notes/B", "original")]);
+    let p = w.project("app");
+    p.local(
+        "stack = ['mine']\n[layer.mine]\nfrom = '../mine'\nplace = 'copy'\npush = ['change']\n\
+         [paths]\nA = { place = 'backed' }\n'notes/' = { place = 'directory' }\n",
+    );
+    p.git(&["worktree", "add", "-q", "-b", "other", "../linked"]);
+    let linked = p.at("../linked");
+    linked.folay(&["pull"]);
+    let working = Watcher::records(&linked).join("working");
+    assert!(fs::canonicalize(linked.path().join("A")).unwrap().starts_with(working.canonicalize().unwrap()));
+    assert!(linked.path().join("notes").is_symlink());
+    let _watcher = Watcher::start(&linked, &[]);
+    for (path, edit) in [("A", "updated"), ("notes/C", "new")] {
+        linked.write(path, edit);
+        assert!(
+            wait_until(|| {
+                fs::read_to_string(src.path().join(path)).ok().as_deref() == Some(edit) && Watcher::idle(&linked)
+            }),
+            "watch did not push {path}"
+        );
+    }
+    assert_eq!(src.read("notes/B"), "original");
 }
 
 #[test]

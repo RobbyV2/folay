@@ -2,6 +2,117 @@ use serde_json::json;
 
 use crate::world::World;
 
+#[test]
+fn the_first_push_after_splitting_a_directory_includes_new_files() {
+    let w = World::new();
+    let p = w.project("app");
+    let mine = w.folder("mine", &[("notes/one", "original")]);
+    let rules = "stack = ['mine']\n[layer.mine]\nfrom = '../mine'\n[paths]\n'notes/' = { place = 'directory' }\n";
+    p.local(rules);
+    p.folay(&["pull"]);
+    p.replace("notes/one", "edited");
+    p.write("notes/sub/two", "new");
+    p.local(&rules.replace("directory", "backed"));
+    p.folay(&["push"]);
+    assert_eq!(mine.read("notes/one"), "edited");
+    assert_eq!(mine.read("notes/sub/two"), "new");
+    assert!(p.path().join("notes/sub/two").is_symlink());
+}
+
+#[test]
+fn a_working_path_survives_git_removing_its_link() {
+    let w = World::new();
+    let p = w.project("app");
+    w.folder("mine", &[("A", "original")]);
+    p.folay(&["clone", "../mine", "--place", "backed"]);
+    let working = p.folay(&["path", "A"]);
+    p.git(&["clean", "-fdx", "--", "A"]);
+    assert!(!p.exists("A"));
+    assert_eq!(p.folay(&["path", "A"]), working);
+    p.write(&working, "edited");
+    p.folay(&["pull"]);
+    assert_eq!(p.read("A"), "edited");
+}
+
+#[test]
+fn add_placement_keeps_folder_routes_across_repeated_adds() {
+    let w = World::new();
+    let p = w.project("app");
+    let corp = w.folder("corp", &[]);
+    let mine = w.folder("mine", &[]);
+    p.local("stack = ['corp', 'mine']\n[layer.corp]\nfrom = '../corp'\n[layer.mine]\nfrom = '../mine'\n");
+    p.write("notes/one", "one");
+    p.folay(&["add", "--to", "corp", "--place", "directory", "notes"]);
+    assert!(p.path().join("notes").is_symlink());
+    p.folay(&["add", "notes"]);
+    assert_eq!(p.folay(&["config", "paths.\"notes/\".place"]), "directory");
+    p.write("notes/sub/two", "two");
+    p.folay(&["push"]);
+    assert_eq!(corp.read("notes/one"), "one");
+    assert_eq!(corp.read("notes/sub/two"), "two");
+    assert!(!mine.exists("notes"));
+
+    p.folay(&["add", "--place", "copy", "notes"]);
+    assert!(!p.path().join("notes").is_symlink());
+    assert_eq!(p.status().of("notes/one", "place"), "copy");
+    assert_eq!(p.status().of("notes/sub/two", "edits"), "corp");
+}
+
+#[test]
+fn add_placement_preserves_existing_settings_and_routes_new_files() {
+    let w = World::new();
+    let p = w.project("app");
+    let corp = w.folder("corp", &[("A", "shared")]);
+    let mine = w.folder("mine", &[]);
+    p.local(
+        "stack = ['corp', 'mine']\n[layer.corp]\nfrom = '../corp'\n[layer.mine]\nfrom = '../mine'\n\
+         [paths]\nA = { layers = ['corp'], conflict = 'mine', access = 'private' }\n",
+    );
+    p.folay(&["pull"]);
+    p.write("B", "new");
+    p.folay(&["add", "--place", "protected", "--to", "corp", "A", "B"]);
+    assert_eq!(p.folay(&["config", "paths.A.conflict"]), "mine");
+    assert_eq!(p.folay(&["config", "paths.A.access"]), "private");
+    assert_eq!(p.status().of("A", "place"), "protected");
+    assert_eq!(p.status().of("B", "edits"), "corp");
+    assert_eq!(p.folay(&["config", "paths.B.layers"]), "[\"corp\"]");
+    p.folay(&["push"]);
+    assert_eq!(corp.read("B"), "new");
+    assert!(!mine.exists("B"));
+}
+
+#[test]
+fn adding_backing_to_a_lower_file_does_not_create_an_override() {
+    let w = World::new();
+    let p = w.project("app");
+    w.folder("corp", &[("A", "shared")]);
+    let mine = w.folder("mine", &[]);
+    p.local("stack = ['corp', 'mine']\n[layer.corp]\nfrom = '../corp'\n[layer.mine]\nfrom = '../mine'\n");
+    p.folay(&["pull"]);
+    p.folay(&["add", "--place", "backed", "A"]);
+    assert!(p.path().join("A").is_symlink());
+    assert_eq!(p.status().of("A", "place"), "backed");
+    assert_eq!(p.status().of("A", "layer"), "corp");
+    p.folay(&["push"]);
+    assert!(!mine.exists("A"));
+}
+
+#[test]
+fn add_checks_placement_before_changing_rules() {
+    let w = World::new();
+    let p = w.project("app");
+    w.folder("mine", &[]);
+    p.folay(&["clone", "../mine"]);
+    p.write("notes/one", "one");
+    p.write("A", "ordinary");
+    assert!(p.folay_fails(&["add", "--place", "directory", "notes", "A"]).contains("folder"));
+    assert!(p.folay_fails(&["add", "--place", "copy", "--from", "dvc", "A"]).contains("--from"));
+    assert!(p.folay_fails(&["add", "--place", "unknown", "A"]).contains("unknown"));
+    assert!(!p.exists("folay.toml"));
+    assert!(!p.path().join("notes").is_symlink());
+    assert_eq!(p.read("A"), "ordinary");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_layer_can_have_more_hardlinks_than_open_files() {
@@ -81,6 +192,53 @@ fn add_respects_a_local_exclusion_before_writing_layer_settings() {
     p.folay(&["push"]);
     assert_eq!(mine.read("A"), "local");
     assert!(!mine.exists("folay.toml"));
+}
+
+#[test]
+fn a_named_override_requires_the_spelling_in_the_index() {
+    let w = World::new();
+    let p = w.project("app");
+    p.git(&["config", "core.ignoreCase", "true"]);
+    p.write("NOTES.md", "project");
+    p.git(&["add", "NOTES.md"]);
+    p.git(&["commit", "-qm", "project notes"]);
+    w.folder("mine", &[("notes.md", "private")]);
+    p.local(
+        "stack=['mine']\n[layer.mine]\nfrom='../mine'\nplace='copy'\n[paths]\n\
+         'notes.md'=true\n'MAIN.RS'={text='private'}\n",
+    );
+    p.folay(&["pull"]);
+    assert_eq!(p.status().0["left"], json!(["MAIN.RS", "notes.md"]));
+    assert_eq!(p.read("NOTES.md"), "project");
+    assert_eq!(p.read("main.rs"), "fn main() {}\n");
+    p.git(&["add", "-A"]);
+    assert_eq!(p.git(&["diff", "--cached", "--name-only"]), "");
+    std::fs::remove_file(p.path().join("NOTES.md")).unwrap();
+    p.folay(&["pull"]);
+    assert!(!p.exists("notes.md"));
+}
+
+#[test]
+fn a_case_only_branch_rename_retires_the_old_override() {
+    let w = World::new();
+    let p = w.project("app");
+    p.git(&["config", "core.ignoreCase", "true"]);
+    p.git(&["switch", "-qc", "team"]);
+    p.git(&["mv", "main.rs", "temp"]);
+    p.git(&["mv", "temp", "MAIN.RS"]);
+    p.git(&["commit", "-qm", "rename"]);
+    p.git(&["switch", "-q", "main"]);
+    let mine = w.folder("mine", &[("main.rs", "private")]);
+    p.local("stack=['mine']\n[layer.mine]\nfrom='../mine'\nplace='copy'\n[paths]\n'main.rs'=true\n");
+    p.folay(&["pull"]);
+    assert_eq!(p.read("main.rs"), "private");
+    p.git(&["switch", "-q", "team"]);
+    p.write("MAIN.RS", "project edit");
+    p.folay(&["pull"]);
+    p.folay(&["push"]);
+    assert_eq!(p.read("MAIN.RS"), "project edit");
+    assert_eq!(mine.read("main.rs"), "private");
+    assert!(!p.read(".git/info/attributes").contains("folay"));
 }
 
 #[test]

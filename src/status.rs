@@ -102,7 +102,11 @@ impl fmt::Display for Status {
             writeln!(f, "  {path}: left to the project, which tracks it")?;
         }
         for path in &self.unignored {
-            writeln!(f, "  {path}: the project's .gitignore un-ignores it, and git shows it")?;
+            if !self.paths.iter().any(|entry| entry.path == *path && entry.place == Place::Protected) {
+                writeln!(f, "  {path}: the project's .gitignore un-ignores it, and git shows it")?;
+            } else if !f.alternate() {
+                writeln!(f, "  {path}: protected against checkout, visible to git")?;
+            }
         }
         for path in &self.skipped {
             writeln!(f, "  {path}: a repository of its own, and not part of the overlay")?;

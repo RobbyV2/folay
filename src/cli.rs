@@ -120,6 +120,22 @@ pub enum Overlay {
     Clone(CloneArgs),
 
     /// Make files or folders part of the overlay
+    ///
+    /// A directory link keeps edits and new files in this worktree's private storage, even
+    /// when Git replaces the folder. For a single backed file, point editors that replace
+    /// links at the path from 'folay path'. Sparse placement also preserves atomic saves
+    /// at the project name during ordinary branch switches. Keep folay's sparse checkout
+    /// and local post-checkout, post-merge and post-commit hooks active in this worktree.
+    /// Protected files are visible to Git as untracked.
+    /// Git refuses ordinary switches that would overwrite them and folay blocks staging.
+    /// Forced checkout, explicit path restores, hard reset and clean can still discard edits.
+    #[command(after_long_help = r#"Examples:
+  folay add --place directory notes
+  folay add --place sparse NOTES.md
+  folay add --place backed NOTES.md
+  "$EDITOR" "$(folay path NOTES.md)"
+  folay add --place protected local.conf
+  folay add --place copy notes"#)]
     Add {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
@@ -131,6 +147,11 @@ pub enum Overlay {
         /// Generate or fetch these paths through a configured provider
         #[arg(long, value_name = "PROVIDER")]
         from: Option<String>,
+
+        /// How to place each path. Use directory for a single folder link, backed for individual
+        /// file links, sparse to protect replacement saves on switch, or protected for visible files.
+        #[arg(long, value_enum, conflicts_with = "from")]
+        place: Option<crate::config::Place>,
     },
 
     /// Take paths, or a layer, out of the overlay
@@ -173,6 +194,11 @@ pub enum Overlay {
         args: Vec<OsString>,
     },
 
+    /// Print the private working path of a backed file or directory
+    ///
+    /// Open this path directly when your editor replaces a standalone symlink on save.
+    Path { path: PathBuf },
+
     /// Print a path's content without placing it
     Get {
         path: PathBuf,
@@ -193,7 +219,6 @@ pub enum Overlay {
         format: EnvFormat,
 
         /// Same as `--as json`
-        /// Print JSON
         #[arg(long)]
         json: bool,
     },
@@ -245,9 +270,10 @@ pub struct CloneArgs {
     #[arg(long)]
     pub dir: Option<String>,
 
-    /// inplace, symlink, hardlink or copy
-    #[arg(long)]
-    pub place: Option<String>,
+    /// Default placement for the layer. A directory layer backs standalone files individually.
+    /// Sparse requires control of this worktree's sparse checkout and local Git hooks.
+    #[arg(long, value_enum)]
+    pub place: Option<crate::config::Place>,
 
     /// ask or auto: what to do with settings the layer brings along
     #[arg(long)]

@@ -14,9 +14,11 @@ mod plan;
 mod project;
 mod session;
 mod source;
+mod sparse;
 mod state;
 mod status;
 mod template;
+mod working;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -83,9 +85,9 @@ fn work(cli: &Cli, command: &Overlay) -> Result<ExitCode> {
             return Ok(code);
         }
         Overlay::Clone(args) => session.clone_layer(&cli.folder, args)?,
-        Overlay::Add { paths, to, from } => {
+        Overlay::Add { paths, to, from, place } => {
             let layer = to.as_deref().map(LayerName::parse).transpose()?;
-            session.add(&relative(&session, cli, paths)?, layer.as_ref(), from.as_deref())?;
+            session.add(&relative(&session, cli, paths)?, layer.as_ref(), from.as_deref(), *place)?;
         }
         Overlay::Rm { layer: Some(layer), .. } => session.rm_layer(&LayerName::parse(layer)?)?,
         Overlay::Rm { paths, keep, .. } => session.rm(&relative(&session, cli, paths)?, *keep)?,
@@ -94,6 +96,12 @@ fn work(cli: &Cli, command: &Overlay) -> Result<ExitCode> {
         Overlay::Git { layer, args } => {
             let status = session.git(&cli.folder, layer.as_deref(), args)?;
             code = ExitCode::from(status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1));
+        }
+        Overlay::Path { path } => {
+            let rel = session.path(&cli.folder, path)?;
+            let file = session.working_path(&rel)?;
+            writeln!(std::io::stdout(), "{}", file.display())?;
+            return Ok(code);
         }
         Overlay::Get { path, layer, json } => {
             let rel = session.path(&cli.folder, path)?;

@@ -15,7 +15,7 @@ use crate::config::{Conflict, Layer, LayerName, Place};
 use crate::files::Content;
 use crate::git::{Git, Repo};
 use crate::path::RelPath;
-use crate::plan::{Appears, Link};
+use crate::plan::Link;
 use crate::project::Project;
 use crate::state::{Edited, Holder};
 use crate::template::Engine;
@@ -107,7 +107,7 @@ pub struct Opened {
     pub holder: Holder,
     pub source: Arc<dyn Source>,
     pub files: BTreeSet<RelPath>,
-    pub appears: Appears,
+    pub place: Place,
     pub access: Access,
     pub has_upstream: bool,
     pub write: bool,
@@ -117,13 +117,13 @@ pub struct Opened {
 }
 
 impl Opened {
-    fn new(holder: Holder, layer: &Layer, source: Arc<dyn Source>, appears: Appears) -> Self {
+    fn new(holder: Holder, layer: &Layer, source: Arc<dyn Source>, place: Place) -> Self {
         let default = if source.history().is_some() { Conflict::Merge } else { Conflict::Theirs };
         Self {
             holder,
             source,
             files: BTreeSet::new(),
-            appears,
+            place,
             access: layer.access.clone().unwrap_or_default(),
             has_upstream: layer.upstream.is_some(),
             write: layer.write,
@@ -134,10 +134,11 @@ impl Opened {
 
     /// Losing the source must never change where the layer's edits go.
     pub fn without_source(holder: Holder, layer: Option<&Layer>, files: BTreeSet<RelPath>, problem: String) -> Self {
+        let place = layer.and_then(|l| l.place).unwrap_or(Place::Copy);
         Self {
             files,
             problem: Some(problem),
-            ..Self::new(holder, layer.unwrap_or(&Layer::default()), Arc::new(Absent), Appears::Copied)
+            ..Self::new(holder, layer.unwrap_or(&Layer::default()), Arc::new(Absent), place)
         }
     }
 
@@ -248,15 +249,14 @@ pub fn open(
     if !inherit && matches!(layer.place, Some(Place::Symlink | Place::Hardlink)) {
         bail!("`access` does not apply to links");
     }
-    let appears = match layer.place {
-        _ if in_place => Appears::Inplace,
-        None if !inherit || !can_link => Appears::Copied,
-        None | Some(Place::Symlink) => Appears::Linked(Link::Symlink),
-        Some(Place::Hardlink) => Appears::Linked(Link::Hardlink),
-        Some(Place::Copy) => Appears::Copied,
+    let place = match layer.place {
+        _ if in_place => Place::Inplace,
+        None if !inherit || !can_link => Place::Copy,
+        None => Place::Symlink,
         Some(Place::Inplace) => bail!("it cannot be inplace: that takes a git address and no `dir`"),
+        Some(place) => place,
     };
-    Ok(Opened::new(Holder::new(name, &location), layer, source, appears))
+    Ok(Opened::new(Holder::new(name, &location), layer, source, place))
 }
 
 fn resolve_upstream(

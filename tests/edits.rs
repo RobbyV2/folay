@@ -160,6 +160,30 @@ fn rm_keep_leaves_an_ordinary_file() {
 }
 
 #[test]
+fn rm_keep_preserves_the_routed_version_when_another_layer_becomes_visible() {
+    for rule in ["'notes/' = { place = 'directory', layers = ['corp'] }", "'notes/a' = ['corp']"] {
+        let w = World::new();
+        let p = w.project("app");
+        let corp = w.folder("corp", &[("notes/a", "team")]);
+        let mine = w.folder("mine", &[("notes/a", "personal")]);
+        p.local(&format!(
+            "stack = ['corp', 'mine']\n[layer.corp]\nfrom = '../corp'\n[layer.mine]\nfrom = '../mine'\n[paths]\n{rule}\n"
+        ));
+        p.folay(&["pull"]);
+        assert_eq!(p.read("notes/a"), "team");
+        p.folay(&["rm", "--keep", "notes"]);
+        assert_eq!(p.read("notes/a"), "team");
+        assert!(!p.path().join("notes").is_symlink() && !p.path().join("notes/a").is_symlink());
+        p.write("notes/a", "ordinary");
+        p.folay(&["push"]);
+        assert_eq!(p.read("notes/a"), "ordinary");
+        assert!(!corp.exists("notes/a"));
+        assert_eq!(mine.read("notes/a"), "personal");
+        assert_eq!(p.status().of("notes/a", "path"), json!(null));
+    }
+}
+
+#[test]
 fn rm_of_a_file_that_was_never_pushed_keeps_it() {
     let (_w, p, _corp, _mine) = two(&[], &[], "symlink");
     p.write("notes/A", "only copy");
@@ -178,6 +202,65 @@ fn rm_of_a_folder() {
     p.folay(&["push"]);
     assert!(!p.exists("d") && !mine.exists("d") && mine.exists("c"));
     assert!(!p.read("folay.toml").contains("\"d/\""));
+}
+
+#[test]
+fn a_partial_removal_cannot_leave_ordinary_files_inside_a_directory_link() {
+    for place in ["copy", "directory"] {
+        let (_w, p, corp, mine) = two(&[("d/shared", "team")], &[("d/a", "one"), ("b", "two")], place);
+        if place == "copy" {
+            p.folay(&["add", "--place", "directory", "d"]);
+        }
+        p.write("d/new", "fresh");
+        for args in [&["rm", "--keep", "b", "d/a"][..], &["rm", "d/shared"], &["rm", "d/new"]] {
+            assert!(p.folay_fails(args).contains("folay add --place copy d"));
+        }
+        p.folay(&["push"]);
+        assert_eq!(mine.read("b"), "two");
+        assert_eq!(mine.read("d/a"), "one");
+        assert_eq!(mine.read("d/new"), "fresh");
+        assert_eq!(corp.read("d/shared"), "team");
+        assert_eq!(p.read("d/shared"), "team");
+        p.folay(&["rm", "d/a"]);
+        p.folay(&["push"]);
+        assert!(!mine.exists("d/a") && !p.exists("d/a"));
+        assert!(p.path().join("d").is_symlink());
+    }
+}
+
+#[test]
+fn removing_overrides_cannot_reopen_a_directory_over_an_excluded_file() {
+    let (_w, p, _corp, mine) = two(&[("d/a", "shared"), ("d/b", "other")], &[("d/a", "mine")], "directory");
+    assert!(p.folay_fails(&["rm", "d"]).contains("folay add --place copy d"));
+    p.folay(&["push"]);
+    assert_eq!(mine.read("d/a"), "mine");
+    assert_eq!(p.read("d/b"), "other");
+    p.folay(&["rm", "--keep", "d"]);
+    p.folay(&["push"]);
+    assert_eq!(p.read("d/a"), "mine");
+    assert!(!mine.exists("d/a") && !p.path().join("d").is_symlink());
+}
+
+#[test]
+fn removing_a_directory_link_keeps_unpushed_files_and_releases_the_folder() {
+    for place in ["copy", "directory"] {
+        for keep in [true, false] {
+            let (_w, p, corp, mine) = two(&[("d/shared", "team")], &[("d/a", "one")], place);
+            if place == "copy" {
+                p.folay(&["add", "--place", "directory", "d"]);
+            }
+            p.write("d/new", "fresh");
+            p.folay(if keep { &["rm", "--keep", "d"] } else { &["rm", "d"] });
+            p.folay(&["push"]);
+            assert!(!p.path().join("d").is_symlink());
+            assert!(!mine.exists("d/a") && !mine.exists("d/new"));
+            assert_eq!(corp.read("d/shared"), "team");
+            assert_eq!(p.exists("d/shared"), keep);
+            assert_eq!(p.exists("d/a"), keep);
+            assert_eq!(p.read("d/new"), "fresh");
+            assert_eq!(p.status().of("d/new", "path"), json!(null));
+        }
+    }
 }
 
 #[test]
@@ -269,6 +352,30 @@ fn paths_are_read_from_the_current_folder() {
     assert!(mine.exists("sub/x") && mine.exists("y"));
     assert!(p.folay_fails(&["add", "../outside"]).contains("outside"));
     assert!(p.folay_fails(&["add", "gone"]).contains("gone"));
+}
+
+#[test]
+fn changing_placement_keeps_the_access_and_conflict_rules_of_a_folder_or_glob() {
+    let w = World::new();
+    let p = w.project("app");
+    let corp = w.folder("corp", &[("notes/a", "team"), ("local.txt", "file")]);
+    let mine = w.folder("mine", &[]);
+    p.local(
+        "stack = ['corp', 'mine']\n[layer.corp]\nfrom = '../corp'\n[layer.mine]\nfrom = '../mine'\n\
+         [paths]\n'notes/' = { place = 'copy', layers = ['corp'], access = { mode = '700' }, conflict = 'mine' }\n\
+         '*.txt' = { access = 'private', conflict = 'theirs' }\n",
+    );
+    p.folay(&["pull"]);
+    p.folay(&["add", "--place", "backed", "notes/a", "local.txt"]);
+    assert_eq!(p.folay(&["config", "paths.\"notes/a\".access.mode"]), "700");
+    assert_eq!(p.folay(&["config", "paths.\"notes/a\".conflict"]), "mine");
+    assert_eq!(p.folay(&["config", "paths.\"local.txt\".access"]), "private");
+    assert_eq!(p.folay(&["config", "paths.\"local.txt\".conflict"]), "theirs");
+    p.write("notes/a", "edit");
+    corp.write("notes/a", "other");
+    p.folay(&["push"]);
+    assert_eq!(corp.read("notes/a"), "edit");
+    assert!(!mine.exists("notes/a"));
 }
 
 #[test]

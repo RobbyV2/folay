@@ -11,7 +11,7 @@ use tempfile::NamedTempFile;
 use crate::config::LayerName;
 use crate::files::{Content, Files};
 use crate::path::RelPath;
-use crate::plan::Link;
+use crate::plan::{CONFIG, Link, Plan, Root};
 use crate::project::Project;
 
 /// A layer together with the place its files come from. When a layer moves to another address, branch or folder, edits
@@ -46,6 +46,19 @@ impl fmt::Display for Holder {
 #[derive(Serialize)]
 pub struct State {
     pub placed: BTreeMap<RelPath, Placed>,
+    /// The private working files outlive their symlinks in the project.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub roots: BTreeMap<RelPath, Root>,
+    /// Git left these names in place during checkout. Only they can still hold private edits.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub sparse: BTreeSet<RelPath>,
+    /// Tracked files still to materialize after moving the private bytes out of Git's way.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub checkout: BTreeSet<RelPath>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub protected: BTreeSet<RelPath>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub protected_rules: Vec<(String, bool)>,
     saved: BTreeMap<Holder, BTreeMap<RelPath, Edit>>,
     /// Paths where the project's git gets the project's version and the folder has ours.
     replaced: BTreeSet<RelPath>,
@@ -69,6 +82,9 @@ pub struct State {
     /// Contents that are of no use once the record without them is written, and not before.
     #[serde(skip)]
     unused: Vec<RelPath>,
+    /// Only registrations made in this session may be undone by a rejected rule.
+    #[serde(skip)]
+    registrations: Vec<(Holder, RelPath)>,
 }
 
 const SAVED: &str = "saved";
@@ -89,6 +105,11 @@ pub struct OverrideBase {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Stored {
+    sparse: BTreeSet<RelPath>,
+    checkout: BTreeSet<RelPath>,
+    protected: BTreeSet<RelPath>,
+    protected_rules: Vec<(String, bool)>,
+    roots: BTreeMap<RelPath, Root>,
     placed: BTreeMap<RelPath, Placed>,
     saved: BTreeMap<Holder, BTreeMap<RelPath, Edit>>,
     replaced: BTreeSet<RelPath>,
@@ -164,8 +185,26 @@ impl State {
             edits.retain(|path, _| !lost.contains(path));
         }
         stored.saved.retain(|_, edits| !edits.is_empty());
-        let Stored { placed, saved, replaced, unignored, auto_clashes, override_bases, override_clashes } = stored;
+        let Stored {
+            sparse,
+            checkout,
+            protected,
+            protected_rules,
+            roots,
+            placed,
+            saved,
+            replaced,
+            unignored,
+            auto_clashes,
+            override_bases,
+            override_clashes,
+        } = stored;
         Ok(Self {
+            sparse,
+            checkout,
+            protected,
+            protected_rules,
+            roots,
             placed,
             saved,
             replaced,
@@ -176,6 +215,7 @@ impl State {
             folder,
             files,
             unused: Vec::new(),
+            registrations: Vec::new(),
         })
     }
 
@@ -189,8 +229,28 @@ impl State {
         Ok(())
     }
 
+    /// Undo new registrations discovered by a rejected rule. Files already in the previous
+    /// plan or whose only remaining copy is here must stay saved.
+    pub fn discard_inputs(&mut self, previous: &Plan, files: &Files) -> Result<()> {
+        for (holder, path) in std::mem::take(&mut self.registrations) {
+            if !previous.entries.contains_key(&path)
+                && !previous.left.contains(&path)
+                && matches!(self.edit(&holder, &path), Some(Edit::Changed { base: None }))
+                && let Some(Edited::Changed(saved)) = self.edited(&holder, &path)?
+                && files.read(&path).is_ok_and(|file| file.as_ref() == Some(&saved))
+            {
+                self.forget(&holder, &path)?;
+                self.placed.remove(&path);
+            }
+        }
+        Ok(())
+    }
+
     /// Keeps the latest version of a path for a layer. An edit that goes on keeps its base.
     pub fn save(&mut self, holder: &Holder, path: &RelPath, content: &Content, base: Base) -> Result<()> {
+        if path.as_str() != CONFIG && base.hash.is_none() && self.edit(holder, path).is_none() {
+            self.registrations.push((holder.clone(), path.clone()));
+        }
         self.put(&within(SAVED, holder, path)?, content)?;
         if !matches!(self.edit(holder, path), Some(Edit::Changed { .. })) {
             self.start(holder, path, base)?;

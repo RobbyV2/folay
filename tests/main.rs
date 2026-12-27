@@ -14,9 +14,11 @@ mod project;
 mod providers;
 mod robust;
 mod safety;
+mod sparse;
 mod story;
 mod tracked;
 mod tree;
+mod working;
 mod world;
 
 use world::World;

@@ -6,23 +6,23 @@ use serde::{Deserialize, Serialize};
 use crate::access::Access;
 use crate::config::{GeneratorSpec, LayerName, Place, Provider, ProviderOutput, Rule, TemplateRef, Treatment};
 use crate::path::{Pattern, RelPath};
-use crate::project::IndexMode;
+use crate::project::{IndexMode, Tracked};
 
 /// What a layer contributes to the plan.
 pub struct LayerView {
     pub name: LayerName,
     pub files: BTreeSet<RelPath>,
     pub write: bool,
-    pub appears: Appears,
+    pub place: Place,
     pub access: Access,
 }
 
-/// How the files of a source appear in the project. A source in place has its files there and nowhere else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Appears {
-    Inplace,
-    Linked(Link),
-    Copied,
+/// A single link in the project, backed by this worktree's private working files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Root {
+    Directory,
+    File,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,10 +131,14 @@ impl Rules {
     }
 
     pub fn for_path(&self, path: &RelPath) -> Option<(&Pattern, &Rule)> {
-        self.0.iter().rev().find_map(|(_, pattern, rule)| {
+        self.matching(path).map(|(_, pattern, rule)| (pattern, rule))
+    }
+
+    pub fn matching(&self, path: &RelPath) -> Option<(&str, &Pattern, &Rule)> {
+        self.0.iter().rev().find_map(|(text, pattern, rule)| {
             let excluded = (*rule == Rule::Off || local_only(rule))
                 && matches!(pattern, Pattern::Path(root) if path.is_below(root));
-            (excluded || pattern.matches(path)).then_some((pattern, rule))
+            (excluded || pattern.matches(path)).then_some((text.as_str(), pattern, rule))
         })
     }
 
@@ -146,6 +150,20 @@ impl Rules {
         })
     }
 
+    /// A declared folder is writable even when the layer has no files in it yet.
+    fn declared_roots(&self) -> Result<BTreeMap<RelPath, Root>> {
+        let mut roots = BTreeMap::new();
+        for (text, pattern, rule) in &self.0 {
+            if matches!(rule, Rule::On(t) if t.place == Some(Place::Directory)) {
+                let Pattern::Folder(folder) = pattern else {
+                    bail!("{text}: directory placement needs a folder rule ending in /, such as \"notes/\"");
+                };
+                roots.insert(folder.clone(), Root::Directory);
+            }
+        }
+        Ok(roots)
+    }
+
     /// Patterns whose new files belong to the overlay.
     pub fn open(&self) -> impl Iterator<Item = &Pattern> {
         self.0.iter().filter_map(|(_, pattern, rule)| match rule {
@@ -154,18 +172,58 @@ impl Rules {
         })
     }
 
+    /// Git can see a new file before folay does. Later rules can exempt it from an earlier protected pattern.
+    pub fn protected_rules(&self) -> impl Iterator<Item = (&str, &Pattern, bool)> {
+        self.0
+            .iter()
+            .skip_while(|(_, _, rule)| !protects(rule))
+            .map(|(text, pattern, rule)| (text.as_str(), pattern, protects(rule)))
+    }
+
     /// Lines for git's exclude file that hide what belongs to the overlay through rules, and nothing else.
     /// As with the rules, the last line that matches counts.
-    pub fn git_lines(&self) -> Vec<String> {
+    pub fn git_lines(&self, plan: &Plan, protected: &BTreeSet<RelPath>) -> Vec<String> {
         let mut lines = Vec::new();
         let mut opened_folders: BTreeSet<RelPath> = BTreeSet::new();
+        let exceptions = protected.iter().chain(&plan.parked);
+        let open: BTreeSet<_> = exceptions.clone().flat_map(RelPath::folders).collect();
+        let has_protection = self.protected_rules().next().is_some();
         for (index, (_, pattern, rule)) in self.0.iter().enumerate() {
+            // The project sees only the link. Its exact exclude line depends on whether the root is parked.
+            let managed = |path: &RelPath| plan.root(path).is_some() || plan.parked_path(path);
+            let hidden_by_link = match pattern {
+                Pattern::Path(path) | Pattern::Folder(path) => managed(path),
+                Pattern::Glob { text, .. } => glob_folder_prefix(text).is_some_and(|p| managed(&p)),
+            };
+            if hidden_by_link
+                || matches!((pattern, rule), (Pattern::Path(path), Rule::On(t))
+                if protected.contains(path) || matches!(t.place, Some(Place::Backed | Place::Sparse)) || protects(rule) && plan.left.contains(path))
+            {
+                continue;
+            }
+            if protects(rule) {
+                lines.push(format!("!{}", pattern.git_line()));
+                if matches!(pattern, Pattern::Folder(_)) {
+                    lines.push(format!("!{}**", pattern.git_line()));
+                }
+                continue;
+            }
             match (rule, pattern) {
                 (Rule::On(_), Pattern::Path(path)) => lines.push(path.git_line()),
+                // Leave every matching directory traversable. Future protected files can occur at any depth.
+                (Rule::On(_), _) if has_protection => {
+                    let mut line = pattern.git_line();
+                    if matches!(pattern, Pattern::Folder(_)) {
+                        line.push_str("**");
+                    }
+                    lines.push(line.clone());
+                    lines.push(format!("!{line}/"));
+                }
                 (Rule::On(_), Pattern::Folder(folder)) => {
-                    let has_exception = self.0.iter().skip(index + 1).any(|(_, inner, inner_rule)| {
-                        *inner_rule == Rule::Off && pattern_can_overlap_folder(inner, folder)
-                    });
+                    let has_exception = open.contains(folder)
+                        || self.0.iter().skip(index + 1).any(|(_, inner, inner_rule)| {
+                            *inner_rule == Rule::Off && pattern_can_overlap_folder(inner, folder)
+                        });
                     if has_exception {
                         self.open_enclosing_folders(index, folder, &mut opened_folders, &mut lines);
                         let hidden_by_outer =
@@ -187,6 +245,7 @@ impl Rules {
                     }
                 }
                 (Rule::On(_), Pattern::Glob { .. }) => lines.push(pattern.git_line()),
+                (Rule::Off, Pattern::Glob { .. }) if has_protection => lines.push(format!("!{}", pattern.git_line())),
                 (Rule::Off, Pattern::Glob { text, .. }) => {
                     if let Some(prefix) = glob_folder_prefix(text) {
                         self.open_enclosing_folders(index, &prefix, &mut opened_folders, &mut lines);
@@ -214,13 +273,27 @@ impl Rules {
                             && (outer.matches(path) || pattern_can_overlap_folder(outer, path))
                     });
                     if matching_on {
-                        self.open_enclosing_folders(index, path, &mut opened_folders, &mut lines);
+                        if !has_protection {
+                            self.open_enclosing_folders(index, path, &mut opened_folders, &mut lines);
+                        }
                         lines.push(format!("!{}", pattern.git_line()));
-                        if matches!(pattern, Pattern::Path(_)) {
+                        if has_protection || matches!(pattern, Pattern::Path(_)) {
                             lines.push(format!("!{}/**", pattern.git_line()));
                         }
                     }
                 }
+            }
+        }
+        // Git cannot unignore a file until every ignored folder leading to it is open.
+        for path in exceptions {
+            if !has_protection {
+                self.open_enclosing_folders(self.0.len(), path, &mut opened_folders, &mut lines);
+            }
+            if plan.parked.contains(path)
+                && self.0.iter().any(|(_, p, rule)| matches!(rule, Rule::On(_)) && !p.names(path) && p.matches(path))
+            {
+                lines.push(format!("!{}", path.git_line()));
+                lines.push(format!("!{}/**", path.git_line()));
             }
         }
         lines
@@ -259,6 +332,10 @@ impl Rules {
     }
 }
 
+fn protects(rule: &Rule) -> bool {
+    matches!(rule, Rule::On(t) if t.place == Some(Place::Protected) && !local_only(rule))
+}
+
 fn local_only(rule: &Rule) -> bool {
     matches!(rule, Rule::On(t) if !t.is_generated() && t.layers.as_ref().is_some_and(Vec::is_empty))
 }
@@ -288,6 +365,14 @@ pub struct Plan {
     pub left: BTreeSet<RelPath>,
     /// Entries that replace a file the project tracks.
     pub replaces: BTreeSet<RelPath>,
+    /// Outermost links to the private working tree, including those hidden on this branch.
+    pub roots: BTreeMap<RelPath, Root>,
+    /// Backed files whose project names are excluded from Git's checkout while private.
+    pub sparse: BTreeSet<RelPath>,
+    /// A single tracked name in a directory gives the project that entire directory on this branch.
+    pub parked: BTreeSet<RelPath>,
+    /// Regular files that must remain visible to Git's untracked-file checks.
+    pub protected: BTreeSet<RelPath>,
     pub rules: Rules,
     pub stack: Vec<LayerName>,
 }
@@ -297,16 +382,16 @@ pub fn resolve(
     stack: &[LayerView],
     paths: &BTreeMap<String, Rule>,
     providers: &BTreeMap<String, Provider>,
-    tracked: &BTreeMap<RelPath, IndexMode>,
+    tracked: &Tracked,
 ) -> Result<Plan> {
+    let rules = Rules::parse(paths, providers)?;
     let mut plan = Plan {
-        entries: BTreeMap::new(),
-        below: BTreeMap::new(),
-        left: BTreeSet::new(),
-        replaces: BTreeSet::new(),
-        rules: Rules::parse(paths, providers)?,
+        roots: rules.declared_roots()?,
+        rules,
         stack: stack.iter().map(|layer| layer.name.clone()).collect(),
+        ..Plan::default()
     };
+    let mut layer_folders = BTreeSet::new();
     let mut paths: BTreeSet<RelPath> = stack.iter().flat_map(|layer| &layer.files).cloned().collect();
     paths.extend(plan.rules.generated_paths().cloned());
     for path in &paths {
@@ -321,58 +406,83 @@ pub fn resolve(
         };
         let allowed: Vec<_> = stack.iter().filter(|layer| plan.allows(&layer.name, path, &treatment)).collect();
         let mut holding = allowed.iter().rev().filter(|layer| layer.files.contains(path));
-        let is_tracked = tracked.contains_key(path);
-        if matches!(tracked.get(path), Some(IndexMode::Other)) {
+        // The clean filter gets the index spelling. Only that exact name can replace a tracked file.
+        let indexed = tracked.entry(path);
+        let is_tracked = indexed.is_some();
+        let leave = indexed.is_some_and(|(name, mode)| !named || name != path || matches!(mode, IndexMode::Other));
+        if leave && treatment.is_generated() {
             plan.left.insert(path.clone());
             continue;
         }
 
         if let Some(generator) = build_generator(path, &treatment, holding.clone().next().copied(), providers)? {
-            if is_tracked && !named {
-                plan.left.insert(path.clone());
-                continue;
-            }
-            let below: Vec<_> = holding.map(|layer| layer.name.clone()).collect();
-            if !below.is_empty() {
-                plan.below.insert(path.clone(), below);
-            }
-            if is_tracked {
-                plan.replaces.insert(path.clone());
-            }
             let access = treatment.access.unwrap_or(Access::Private);
-            plan.entries.insert(path.clone(), Entry::Generated { generator, access });
+            plan.insert(
+                path,
+                Entry::Generated { generator, access },
+                is_tracked,
+                holding.map(|layer| layer.name.clone()),
+            );
             continue;
         }
 
         let (Some(from), Some(top)) = (holding.next(), allowed.last()) else { continue };
-        if is_tracked && !named {
+        let place = treatment.place.unwrap_or(from.place);
+        if place == Place::Inplace && from.place != Place::Inplace
+            || from.place == Place::Inplace && matches!(place, Place::Symlink | Place::Hardlink)
+        {
+            bail!("{path}: the layer {} has no {place} placement", from.name);
+        }
+        if place == Place::Protected && tracked.claims(path) {
+            plan.left.insert(path.clone());
+            continue;
+        }
+        // A route or access rule within a declared folder can change a file's treatment without splitting the link.
+        if !matches!(plan.root(path), Some((_, Root::Directory))) {
+            match place {
+                Place::Directory | Place::Backed | Place::Sparse => {
+                    if place == Place::Directory
+                        && let Some(folder) = path.folders().next()
+                    {
+                        layer_folders.insert(folder);
+                    } else {
+                        plan.roots.insert(path.clone(), Root::File);
+                        if place == Place::Sparse {
+                            plan.sparse.insert(path.clone());
+                        }
+                    }
+                }
+                Place::Protected => {
+                    plan.protected.insert(path.clone());
+                }
+                _ => {}
+            }
+        }
+        if leave {
             plan.left.insert(path.clone());
             continue;
         }
         let edits = if from.write { from } else { top };
         let access = treatment.access.unwrap_or_else(|| from.access.clone());
-        let entry = match appearance(path, from, treatment.place)? {
-            Appears::Linked(link)
-                if edits.name == from.name && !is_tracked && path.as_str() != CONFIG && access.is_inherit() =>
-            {
+        let link = match place {
+            Place::Symlink => Some(Link::Symlink),
+            Place::Hardlink => Some(Link::Hardlink),
+            _ => None,
+        };
+        let entry = match link {
+            Some(link) if edits.name == from.name && !is_tracked && path.as_str() != CONFIG && access.is_inherit() => {
                 Entry::Linked { layer: from.name.clone(), link }
             }
-            appears => Entry::Separate {
+            _ => Entry::Separate {
                 from: from.name.clone(),
                 edits: edits.name.clone(),
-                inplace: appears == Appears::Inplace,
+                inplace: place == Place::Inplace,
                 access,
             },
         };
-        let below: Vec<_> = holding.map(|layer| layer.name.clone()).collect();
-        if !below.is_empty() {
-            plan.below.insert(path.clone(), below);
-        }
-        if is_tracked {
-            plan.replaces.insert(path.clone());
-        }
-        plan.entries.insert(path.clone(), entry);
+        plan.insert(path, entry, is_tracked, holding.map(|layer| layer.name.clone()));
     }
+    plan.finish_roots(layer_folders, &paths, tracked)?;
     Ok(plan)
 }
 
@@ -409,18 +519,154 @@ fn build_generator(
     }
 }
 
-fn appearance(path: &RelPath, from: &LayerView, asked: Option<Place>) -> Result<Appears> {
-    Ok(match (asked, from.appears) {
-        (None, appears) => appears,
-        (Some(Place::Inplace), Appears::Inplace) => Appears::Inplace,
-        (Some(Place::Symlink), Appears::Linked(_) | Appears::Copied) => Appears::Linked(Link::Symlink),
-        (Some(Place::Hardlink), Appears::Linked(_) | Appears::Copied) => Appears::Linked(Link::Hardlink),
-        (Some(Place::Copy), Appears::Linked(_) | Appears::Copied) => Appears::Copied,
-        (Some(place), _) => bail!("{path}: the layer {} has no {place} placement", from.name),
-    })
+impl Root {
+    pub fn find<'a>(roots: &'a BTreeMap<RelPath, Self>, path: &RelPath) -> Option<(&'a RelPath, Self)> {
+        if roots.is_empty() {
+            return None;
+        }
+        let (name, kind) =
+            roots.get_key_value(path).or_else(|| path.folders().find_map(|folder| roots.get_key_value(&folder)))?;
+        Some((name, *kind))
+    }
 }
 
 impl Plan {
+    fn insert(&mut self, path: &RelPath, entry: Entry, tracked: bool, below: impl Iterator<Item = LayerName>) {
+        let below: Vec<_> = below.collect();
+        if !below.is_empty() {
+            self.below.insert(path.clone(), below);
+        }
+        if tracked {
+            self.replaces.insert(path.clone());
+        }
+        self.entries.insert(path.clone(), entry);
+    }
+
+    #[cfg(test)]
+    pub fn git_lines(&self) -> Vec<String> {
+        self.rules.git_lines(self, &self.protected)
+    }
+
+    pub fn root(&self, path: &RelPath) -> Option<(&RelPath, Root)> {
+        Root::find(&self.roots, path)
+    }
+
+    pub fn parked_path(&self, path: &RelPath) -> bool {
+        !self.parked.is_empty() && (self.parked.contains(path) || path.folders().any(|p| self.parked.contains(&p)))
+    }
+
+    pub fn place(&self, path: &RelPath, entry: &Entry) -> Place {
+        match self.root(path) {
+            Some((_, Root::Directory)) => Place::Directory,
+            Some((_, Root::File)) if self.sparse.contains(path) => Place::Sparse,
+            Some((_, Root::File)) => Place::Backed,
+            None if self.protected.contains(path) => Place::Protected,
+            None => entry.place(),
+        }
+    }
+
+    /// A directory link covers every layer and every file below it, independent of the order in which they were seen.
+    fn finish_roots(
+        &mut self,
+        layer_folders: BTreeSet<RelPath>,
+        paths: &BTreeSet<RelPath>,
+        tracked: &Tracked,
+    ) -> Result<()> {
+        for folder in layer_folders {
+            if self.roots.insert(folder.clone(), Root::Directory) == Some(Root::File) {
+                bail!("{folder} cannot be both a file and a directory");
+            }
+        }
+        if self.roots.is_empty() {
+            return Ok(());
+        }
+        // Parents sort first. Two nested directory rules share one link.
+        for (path, kind) in std::mem::take(&mut self.roots) {
+            if let Some((outer, parent)) = self.root(&path) {
+                if parent != Root::Directory || kind != Root::Directory {
+                    bail!("{path}: incompatible placement within {outer}");
+                }
+                continue;
+            }
+            if kind == Root::Directory && self.entries.contains_key(&path)
+                || path.folders().any(|p| self.entries.contains_key(&p))
+            {
+                bail!("{path}: a file occupies a folder needed for placement");
+            }
+            if tracked.claims(&path) {
+                self.parked.insert(path.clone());
+            }
+            self.roots.insert(path, kind);
+        }
+        self.check_directory_rules(paths)?;
+        self.apply_roots()
+    }
+
+    fn check_directory_rules(&self, paths: &BTreeSet<RelPath>) -> Result<()> {
+        let incompatible = |rule: &Rule| match rule {
+            Rule::Off => true,
+            Rule::On(t) => t.is_generated() || local_only(rule) || t.place.is_some_and(|p| p != Place::Directory),
+        };
+        for (text, pattern, rule) in &self.rules.0 {
+            if incompatible(rule)
+                && let Some((root, Root::Directory)) = match pattern {
+                    Pattern::Path(p) | Pattern::Folder(p) => self.root(p),
+                    Pattern::Glob { text, .. } => glob_folder_prefix(text).and_then(|p| self.root(&p)),
+                }
+            {
+                bail!("{text}: rule conflicts with directory placement at {root}");
+            }
+        }
+        // A glob can cross the boundary without a literal prefix (for example **/*.local).
+        for path in paths {
+            if let Some((root, Root::Directory)) = self.root(path)
+                && let Some((Pattern::Glob { .. }, rule)) = self.rules.for_path(path)
+                && incompatible(rule)
+            {
+                bail!("{path}: rule conflicts with directory placement at {root}");
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_roots(&mut self) -> Result<()> {
+        let mut entries = std::mem::take(&mut self.entries);
+        for (path, entry) in &mut entries {
+            let Some((root, kind)) = self.root(path) else { continue };
+            if self.parked.contains(root) {
+                self.left.insert(path.clone());
+                self.below.remove(path);
+                self.replaces.remove(path);
+                self.protected.remove(path);
+            } else if kind == Root::File {
+                if path != root {
+                    bail!("{path}: {root} is a backed file");
+                }
+            } else {
+                if self.protected.contains(path) {
+                    bail!("{path}: protected placement conflicts with directory placement at {root}");
+                }
+                match entry {
+                    Entry::Separate { inplace, .. } => *inplace = false,
+                    Entry::Linked { layer, .. } => {
+                        *entry = Entry::Separate {
+                            from: layer.clone(),
+                            edits: layer.clone(),
+                            inplace: false,
+                            access: Access::Inherit,
+                        }
+                    }
+                    Entry::Generated { .. } => {
+                        bail!("{path}: generated output conflicts with directory placement at {root}")
+                    }
+                }
+            }
+        }
+        entries.retain(|path, _| !self.left.contains(path));
+        self.entries = entries;
+        Ok(())
+    }
+
     /// A provider owns its scratch paths and an entire output tree, even under broader layer rules.
     pub fn is_generated(&self, path: &RelPath) -> bool {
         let generated = |p: &RelPath| matches!(self.entries.get(p), Some(Entry::Generated { .. }));
@@ -431,8 +677,12 @@ impl Plan {
 
     /// The layer a file nobody holds yet belongs to, or `None` if it is not part of the overlay or is generated.
     pub fn edits_for_new(&self, path: &RelPath) -> Option<&LayerName> {
-        match self.rules.for_path(path)? {
-            (_, Rule::On(treatment)) if !treatment.is_generated() => self.highest(path, treatment),
+        if self.parked_path(path) || self.roots.get(path) == Some(&Root::Directory) {
+            return None;
+        }
+        match self.rules.for_path(path) {
+            Some((_, Rule::On(treatment))) if !treatment.is_generated() => self.highest(path, treatment),
+            None if matches!(self.root(path), Some((_, Root::Directory))) => self.highest(path, &Treatment::default()),
             _ => None,
         }
     }
@@ -483,13 +733,7 @@ mod tests {
 
     fn layer(name: &str, files: &[&str]) -> LayerView {
         let files = files.iter().map(|file| path(file)).collect();
-        LayerView {
-            name: self::name(name),
-            files,
-            write: false,
-            appears: Appears::Linked(Link::Symlink),
-            access: Access::Inherit,
-        }
+        LayerView { name: self::name(name), files, write: false, place: Place::Symlink, access: Access::Inherit }
     }
 
     fn name(text: &str) -> LayerName {
@@ -502,8 +746,11 @@ mod tests {
 
     fn plan(stack: &[LayerView], rules: &str, tracked: &[&str]) -> Result<Plan> {
         let config = config::parse::<Accept>(&format!("[paths]\n{rules}")).unwrap();
-        let tracked = tracked.iter().map(|file| (path(file), IndexMode::File { executable: false })).collect();
-        resolve(stack, &config.paths, &config.provider, &tracked)
+        let mut index = Tracked::default();
+        for file in tracked {
+            index.insert(path(file), IndexMode::File { executable: false });
+        }
+        resolve(stack, &config.paths, &config.provider, &index)
     }
 
     fn linked(layer: &str) -> Entry {
@@ -591,7 +838,7 @@ mod tests {
 
     #[test]
     fn a_layer_in_place_is_not_linked() {
-        let mine = LayerView { appears: Appears::Inplace, ..layer("mine", &["A"]) };
+        let mine = LayerView { place: Place::Inplace, ..layer("mine", &["A"]) };
         let expected =
             Entry::Separate { from: name("mine"), edits: name("mine"), inplace: true, access: Access::Inherit };
         assert_eq!(plan(&[mine], "", &[]).unwrap().entries[&path("A")], expected);
@@ -603,6 +850,129 @@ mod tests {
         assert_eq!(copy.entries[&path("A")], separate("mine", "mine"));
         let error = plan(&[layer("mine", &["A"])], "A = { place = \"inplace\" }", &[]).err().unwrap().to_string();
         assert!(error.contains('A') && error.contains("mine") && error.contains("inplace"), "{error}");
+    }
+
+    #[test]
+    fn directory_rules_cover_empty_folders_and_preserve_nested_routes() {
+        let rules = r#"
+            "docs/notes/" = { place = "directory" }
+            "docs/notes/empty/" = { place = "directory" }
+            "docs/notes/shared" = { layers = ["corp"], access = "private" }
+        "#;
+        let stack = [layer("corp", &["docs/notes/shared", "docs/notes/mine"]), layer("mine", &[])];
+        let p = plan(&stack, rules, &[]).unwrap();
+        let root = path("docs/notes");
+        assert_eq!(p.roots, BTreeMap::from([(root.clone(), Root::Directory)]));
+        assert_eq!(p.root(&path("docs/notes/empty/new")), Some((&root, Root::Directory)));
+        assert_eq!(p.root(&path("docs/notes2/a")), None);
+        assert_eq!(p.entries[&path("docs/notes/mine")], separate("corp", "mine"));
+        let shared = &p.entries[&path("docs/notes/shared")];
+        assert_eq!(shared.layers(), Some((&name("corp"), &name("corp"))));
+        assert_eq!(shared.access(), &Access::Private);
+        assert_eq!(p.place(&path("docs/notes/shared"), shared), Place::Directory);
+        assert_eq!(p.git_lines(), Vec::<String>::new());
+        let empty = plan(&[layer("mine", &[])], rules, &[]).unwrap();
+        assert_eq!(empty.roots, p.roots);
+        assert_eq!(empty.edits_for_new(&path("docs/notes/new")), Some(&name("mine")));
+    }
+
+    #[test]
+    fn directory_layers_group_top_folders_and_back_individual_files() {
+        let stack = [
+            layer("corp", &["d/a"]),
+            LayerView { place: Place::Directory, ..layer("mine", &["d/sub/b", "README", "other/a", "file"]) },
+        ];
+        let rules = r#""other/" = { place = "backed" }
+            file = { place = "copy" }"#;
+        let p = plan(&stack, rules, &[]).unwrap();
+        assert_eq!(
+            p.roots,
+            BTreeMap::from(
+                [(path("d"), Root::Directory), (path("README"), Root::File), (path("other/a"), Root::File),]
+            )
+        );
+        assert_eq!(p.edits_for_new(&path("d/new")), Some(&name("mine")));
+        assert_eq!(p.edits_for_new(&path("outside/new")), None);
+        for (file, expected) in [("d/a", Place::Directory), ("README", Place::Backed), ("file", Place::Copy)] {
+            let file = path(file);
+            assert_eq!(p.place(&file, &p.entries[&file]), expected);
+        }
+    }
+
+    #[test]
+    fn a_tracked_name_parks_the_whole_link_on_this_branch() {
+        let stack = [layer("mine", &["x/d/a", "x/d/b", "single", "other"])];
+        let rules = r#""x/d/" = { place = "directory" }
+            "x/d/a" = true
+            single = { place = "backed" }"#;
+        for tracked in ["x", "x/d", "x/d/a", "x/d/project"] {
+            let p = plan(&stack, rules, &[tracked, "single/descendant"]).unwrap();
+            assert_eq!(p.parked, BTreeSet::from([path("x/d"), path("single")]));
+            assert!(p.parked_path(&path("x/d/new")));
+            assert_eq!(p.edits_for_new(&path("x/d/new")), None);
+            assert_eq!(p.left, BTreeSet::from([path("x/d/a"), path("x/d/b"), path("single")]));
+            assert_eq!(p.entries, BTreeMap::from([(path("other"), linked("mine"))]));
+            assert!(p.replaces.is_empty() && p.git_lines().is_empty());
+        }
+    }
+
+    #[test]
+    fn private_placements_override_an_inplace_layer_and_keep_edit_destinations() {
+        let stack = [LayerView { place: Place::Inplace, ..layer("corp", &["a", "b", "d/file"]) }, layer("mine", &[])];
+        let rules = r#"a = { place = "backed" }
+            b = { place = "protected" }
+            "d/" = { place = "directory" }"#;
+        let p = plan(&stack, rules, &[]).unwrap();
+        assert!(p.entries.values().all(|entry| *entry == separate("corp", "mine")));
+        assert_eq!(p.protected, BTreeSet::from([path("b")]));
+        assert_eq!(p.place(&path("b"), &p.entries[&path("b")]), Place::Protected);
+        let p = plan(&stack, rules, &["a", "b"]).unwrap();
+        assert_eq!(p.left, BTreeSet::from([path("a"), path("b")]));
+        assert!(p.protected.is_empty() && p.replaces.is_empty() && p.git_lines().is_empty());
+    }
+
+    #[test]
+    fn protected_files_need_open_parent_folders() {
+        let stack = [LayerView { place: Place::Protected, ..layer("mine", &["d/sub/file"]) }];
+        let p = plan(&stack, r#""d/" = true"#, &[]).unwrap();
+        assert_eq!(p.git_lines(), ["/d/*", "!/d/sub/", "/d/sub/*"]);
+        let rules = r#""d/" = true
+            "d/sub/" = { place = "directory" }"#;
+        let parked = plan(&stack, rules, &["d/sub/project"]).unwrap();
+        assert_eq!(parked.git_lines(), ["/d/*", "!/d/sub", "!/d/sub/**"]);
+    }
+
+    #[test]
+    fn a_project_file_above_or_below_a_protected_name_keeps_its_place() {
+        let stack = [LayerView { place: Place::Protected, ..layer("mine", &["d/file"]) }];
+        for tracked in ["d", "d/file", "d/file/project"] {
+            let p = plan(&stack, "", &["d/file-2", tracked]).unwrap();
+            assert!(p.entries.is_empty() && p.protected.is_empty());
+            assert_eq!(p.left, BTreeSet::from([path("d/file")]));
+        }
+        let p = plan(&stack, "", &["d/file-2"]).unwrap();
+        assert_eq!(p.protected, BTreeSet::from([path("d/file")]));
+    }
+
+    #[test]
+    fn a_directory_link_cannot_hide_contradictory_placements() {
+        let stack = [layer("mine", &["d/file"])];
+        let error = plan(&stack, r#"d = { place = "directory" }"#, &[]).err().unwrap();
+        assert!(error.to_string().contains("folder"));
+        for rule in [
+            "false",
+            r#"{ text = "value" }"#,
+            r#"{ place = "copy" }"#,
+            r#"{ place = "backed" }"#,
+            r#"{ place = "protected" }"#,
+        ] {
+            let rules = format!("\"d/\" = {{ place = \"directory\" }}\n\"d/file\" = {rule}");
+            let error = plan(&stack, &rules, &[]).err().unwrap().to_string();
+            assert!(error.contains("d/file") && error.contains("directory"), "{error}");
+        }
+        let rules = r#""d/" = { place = "directory" }
+            "**/file" = { place = "copy" }"#;
+        assert!(plan(&stack, rules, &[]).is_err());
     }
 
     #[test]

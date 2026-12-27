@@ -1,8 +1,9 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, File, Metadata, OpenOptions, ReadDir};
@@ -115,11 +116,41 @@ impl Files {
         Ok(Self { root: root.to_owned(), dir })
     }
 
-    pub fn entries(&self, folder: Option<&RelPath>) -> io::Result<ReadDir> {
+    fn entries(&self, folder: Option<&RelPath>) -> io::Result<ReadDir> {
         match folder {
             Some(folder) => Self::descend(self.dir.try_clone()?, folder.as_path(), false)?.entries(),
             None => self.dir.entries(),
         }
+    }
+
+    /// Scan without following directory links. A source can skip Git metadata and unsupported
+    /// names. A whole working folder must account for everything before it can be moved.
+    pub fn collect(&self, start: Option<&RelPath>, files: &mut BTreeSet<RelPath>) -> Result<()> {
+        let mut open = vec![start.cloned()];
+        while let Some(folder) = open.pop() {
+            let prefix = folder.as_ref().map_or_else(String::new, |p| format!("{p}/"));
+            for entry in self.entries(folder.as_ref())? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let parsed = name
+                    .to_str()
+                    .context("working filename is not UTF-8")
+                    .and_then(|n| RelPath::parse(&format!("{prefix}{n}")));
+                let path = match parsed {
+                    Err(_) if start.is_none() => continue,
+                    other => other?,
+                };
+                let kind = entry.file_type()?;
+                if kind.is_symlink() || kind.is_file() {
+                    files.insert(path);
+                } else if kind.is_dir() {
+                    open.push(Some(path));
+                } else {
+                    ensure!(start.is_none(), "{path}: expected an ordinary file");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Hold the containing directory while operating on a single name. Even links into this tree
@@ -199,14 +230,17 @@ impl Files {
         )
     }
 
-    /// A path provider can overwrite its output in place. Give it a separate inode before it runs.
+    /// Keep in-place writes to a provider output or a private working copy off other names of this file.
     pub fn detach_shared(&self, path: &RelPath) -> Result<()> {
         let shared = self.inspect(path, |file| Ok((file.metadata()?.nlink() > 1).then_some(file)), |_| None)?;
         if let Some(mut file) = shared.flatten() {
             let full = self.checked_path(path)?;
             let mut copy = NamedTempFile::new_in(full.parent().context("a file has a folder")?)?;
             io::copy(&mut file, &mut copy)?;
-            copy.persist(full)?;
+            copy.as_file().set_permissions(file.metadata()?.permissions().into_std(copy.as_file())?)?;
+            // Windows can refuse to replace a hardlink while its destination is open.
+            drop(file);
+            copy.persist(full).with_context(|| format!("cannot detach hardlink at {path}"))?;
         }
         Ok(())
     }
@@ -336,6 +370,32 @@ impl Files {
         Ok(())
     }
 
+    /// Expose a private working copy only if the project has no entry at this name.
+    pub fn expose(&self, path: &RelPath, target: &Path) -> Result<()> {
+        let text = self.text(path, Link::Symlink, target);
+        let (parent, name) = self.leaf(path.as_path(), true)?;
+        #[cfg(unix)]
+        parent.symlink_contents(&text, name)?;
+        #[cfg(windows)]
+        {
+            let _ = (parent, name);
+            symlink(&text, &path.join_to(&self.root))?;
+        }
+        Ok(())
+    }
+
+    pub fn make_dir(&self, path: &RelPath) -> Result<()> {
+        Self::descend(self.dir.try_clone()?, path.as_path(), true)?;
+        Ok(())
+    }
+
+    /// Move a placement as a unit, with both parents opened without following links.
+    pub fn move_to(&self, path: &RelPath, dest: &Self) -> Result<()> {
+        let (parent, name) = self.leaf(path.as_path(), false)?;
+        let (other, new) = dest.leaf(path.as_path(), true)?;
+        parent.rename(name, &other, new).with_context(|| format!("cannot move {path} into {}", dest.root.display()))
+    }
+
     /// A path below this folder without the folder, so that it stays right when the folder is moved. Others as they are.
     pub fn relative(&self, path: &Path) -> PathBuf {
         path.strip_prefix(&self.root).unwrap_or(path).to_owned()
@@ -362,6 +422,8 @@ impl Files {
                 let up = path.as_path().components().skip(1).map(|_| std::ffi::OsStr::new(".."));
                 up.chain(inside).collect()
             }
+            #[cfg(windows)]
+            (Link::Symlink, _) => target.components().collect(),
             _ => target.to_owned(),
         }
     }
@@ -401,12 +463,16 @@ impl Files {
             }
             Ok(()) => {}
         }
+        self.prune(path);
+        Ok(())
+    }
+
+    pub fn prune(&self, path: &RelPath) {
         for folder in path.as_path().ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) {
             if self.leaf(folder, false).and_then(|(parent, name)| parent.remove_dir(name)).is_err() {
                 break;
             }
         }
-        Ok(())
     }
 }
 

@@ -20,6 +20,55 @@ pub enum IndexMode {
     Other,
 }
 
+/// Git matches sparse patterns using core.ignoreCase, but checkout-index needs the original spelling.
+#[derive(Default)]
+pub struct Tracked {
+    entries: BTreeMap<RelPath, (IndexMode, Option<RelPath>)>,
+    pub skipped: BTreeSet<RelPath>,
+    ignore_case: bool,
+}
+
+impl Tracked {
+    pub fn insert(&mut self, path: RelPath, mode: IndexMode) {
+        if self.ignore_case {
+            self.entries.insert(path.folded(), (mode, Some(path)));
+        } else {
+            self.entries.insert(path, (mode, None));
+        }
+    }
+
+    pub fn entry(&self, path: &RelPath) -> Option<(&RelPath, &IndexMode)> {
+        let key = self.ignore_case.then(|| path.folded());
+        let (name, (mode, original)) = self.entries.get_key_value(key.as_ref().unwrap_or(path))?;
+        Some((original.as_ref().unwrap_or(name), mode))
+    }
+
+    pub fn get(&self, path: &RelPath) -> Option<&IndexMode> {
+        self.entry(path).map(|(_, mode)| mode)
+    }
+
+    pub fn contains_key(&self, path: &RelPath) -> bool {
+        self.get(path).is_some()
+    }
+
+    pub fn claims(&self, path: &RelPath) -> bool {
+        self.collisions(path).next().is_some()
+    }
+
+    /// A branch can track a private file's parent, the same name or a path below it.
+    pub fn collisions(&self, path: &RelPath) -> impl Iterator<Item = &RelPath> {
+        let key = if self.ignore_case { path.folded() } else { path.clone() };
+        let ancestors = key.folders().find_map(|p| self.entries.get_key_value(&p));
+        let prefix = key.clone();
+        let tree = self
+            .entries
+            .range(key.clone()..)
+            .take_while(move |(p, _)| p.as_str().starts_with(prefix.as_str()))
+            .filter(move |(p, _)| **p == key || p.is_below(&key));
+        ancestors.into_iter().chain(tree).map(|(p, (_, original))| original.as_ref().unwrap_or(p))
+    }
+}
+
 /// The git repository folay places files into.
 pub struct Project {
     pub root: PathBuf,
@@ -35,16 +84,43 @@ pub struct Project {
 
 impl Project {
     pub fn find(git: &Git, from: &Path) -> Result<Self> {
+        if let Some(project) = Self::discover(git, from)? {
+            return Ok(project);
+        }
+        // A shell inside a linked folder reports its physical path inside the worktree's Git directory.
+        let absolute = files::strip_verbatim(&from.canonicalize()?);
+        if let Some(working) = absolute.ancestors().find(|p| p.ends_with("folay/working"))
+            && let Some(data) = working.parent().and_then(Path::parent)
+        {
+            let marker = data.join("gitdir");
+            let dot_git = if marker.is_file() {
+                files::strip_verbatim(&data.join(fs::read_to_string(marker)?.trim_end()))
+            } else {
+                data.to_owned()
+            };
+            if let Some(root) = dot_git.parent()
+                && let Some(project) = Self::discover(git, root)?
+                && project.git_dir == data
+            {
+                return Ok(project);
+            }
+        }
+        anyhow::bail!("{} is not inside a git repository", from.display())
+    }
+
+    fn discover(git: &Git, from: &Path) -> Result<Option<Self>> {
         let asked = ["rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"];
         let output = git.try_run(&Repo::at(from), &asked)?;
-        ensure!(output.status.success(), "{} is not inside a git repository", from.display());
+        if !output.status.success() {
+            return Ok(None);
+        }
         let printed = git::text(&output.stdout)?;
         let mut lines = printed.lines();
         let mut next = || lines.next().context("git did not name the project's folders");
         let (root, git_dir) = (files::strip_verbatim(Path::new(next()?)), files::strip_verbatim(Path::new(next()?)));
         let common_dir = files::strip_verbatim(&fs::canonicalize(from.join(next()?))?);
         let (shared, own) = (common_dir.join("folay"), git_dir.join("folay"));
-        Ok(Self { root, git_dir, common_dir, shared, own })
+        Ok(Some(Self { root, git_dir, common_dir, shared, own }))
     }
 
     /// The folder with a layer's git data. A dry run makes new ones among its copies.
@@ -98,18 +174,66 @@ impl Project {
         Ok(names)
     }
 
-    pub fn tracked(&self, git: &Git) -> Result<BTreeMap<RelPath, IndexMode>> {
-        let output = git.run(&self.repo(), &["ls-files", "--stage", "-z"])?;
-        let entries = output.split(|b| *b == 0).filter_map(|line| {
-            let (info, path) = std::str::from_utf8(line).ok()?.split_once('\t')?;
-            let mode = match (info.split_once(' ')?.0, info.ends_with(" 0")) {
+    pub fn ignore_case(&self, git: &Git) -> Result<bool> {
+        Ok(git.ask(&self.repo(), &["config", "--bool", "core.ignoreCase"])?.as_deref() == Some("true"))
+    }
+
+    pub fn tracked(&self, git: &Git) -> Result<Tracked> {
+        self.tracked_paths(git, self.ignore_case(git)?, &[])
+    }
+
+    pub fn tracked_paths(&self, git: &Git, ignore_case: bool, specs: &[&str]) -> Result<Tracked> {
+        let repo = self.repo();
+        let mut tracked = Tracked { ignore_case, ..Tracked::default() };
+        // A sparse-aware read can clear skip-worktree in memory merely because the private file is present.
+        let list = ["-c", "core.sparseCheckout=false", "ls-files", "-t", "--stage", "-z", "--"];
+        let output = git.run(&repo, &[list.as_slice(), specs].concat())?;
+        let mut intents = None;
+        for line in output.split(|b| *b == 0) {
+            let Ok(line) = std::str::from_utf8(line) else { continue };
+            let Some((info, name)) = line.split_once('\t') else { continue };
+            let Some((flag, info)) = info.split_once(' ') else { continue };
+            let Ok(path) = RelPath::parse(name) else { continue };
+            let Some((mode, object)) = info.split_once(' ') else { continue };
+            // Only empty blobs can be placeholders from `git add -N` (SHA-1 or SHA-256).
+            if matches!(
+                object,
+                "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0"
+                    | "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813 0"
+            ) {
+                if intents.is_none() {
+                    intents = Some(self.intent_to_add(git, specs)?);
+                }
+                if intents.as_ref().is_some_and(|names| names.contains(&path)) {
+                    continue;
+                }
+            }
+            let mode = match (mode, info.ends_with(" 0")) {
                 ("100644", true) => IndexMode::File { executable: false },
                 ("100755", true) => IndexMode::File { executable: true },
                 _ => IndexMode::Other,
             };
-            Some((RelPath::parse(path).ok()?, mode))
-        });
-        Ok(entries.collect())
+            if flag == "S" {
+                tracked.skipped.insert(path.clone());
+            }
+            tracked.insert(path, mode);
+        }
+        Ok(tracked)
+    }
+
+    /// Compare only staged additions, so this is safe even from inside Git's clean filter.
+    /// A genuinely staged empty file belongs to the project. An intent-to-add entry does not.
+    fn intent_to_add(&self, git: &Git, specs: &[&str]) -> Result<BTreeSet<RelPath>> {
+        let additions = |flag| {
+            let args = ["diff", "--cached", "--no-renames", "--name-only", "-z", "--diff-filter=A", flag, "--"];
+            git.paths(&self.repo(), &[args.as_slice(), specs].concat())
+        };
+        let mut paths = additions("--ita-visible-in-index")?;
+        if !paths.is_empty() {
+            let staged = additions("--ita-invisible-in-index")?;
+            paths.retain(|path| !staged.contains(path));
+        }
+        Ok(paths)
     }
 
     /// Files the project does not track below these pathspecs, hidden ones too, and folders that are repositories of
