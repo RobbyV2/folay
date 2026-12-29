@@ -474,7 +474,16 @@ impl Session {
             return Ok(false);
         }
         let Some(history) = self.layer(name)?.source.history() else { return Ok(true) };
-        Ok(history.committed(&BTreeSet::from([path.clone()]))?.get(path) != own)
+        let committed = history.committed(&BTreeSet::from([path.clone()]))?;
+        let head = committed.get(path);
+        if head == own {
+            return Ok(false);
+        }
+        // Another project can pull into the same checkout and merge a change into our uncommitted
+        // file. In that case only the earlier, visible version is a base for an atomic save.
+        Ok(history.kind != source::Kind::Checkout
+            || head.is_some_and(|head| head.hash() == *version)
+            || self.state.base(version)?.is_none())
     }
 
     /// Makes a layer have nothing at a path from the next push on, unless it has another version by then than the one

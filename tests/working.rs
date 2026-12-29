@@ -195,6 +195,34 @@ fn an_interrupted_link_keeps_only_a_different_file_aside() {
 }
 
 #[test]
+#[cfg(unix)]
+fn atomic_saves_while_merging_keep_the_other_devices_line() {
+    let w = World::new();
+    let p = w.project("app");
+    let url = w.remote("mine", &[("app/N", "one\n2\n3\n")]);
+    let other = w.checkout(&url, "other");
+    w.checkout(&url, "mine");
+    p.local("stack = ['mine']\n[layer.mine]\nfrom = '../mine'\ndir = 'app'\npush = ['change']\n");
+    p.folay(&["pull"]);
+    other.write("app/N", "one\n2\nthree\n");
+    other.publish("last line");
+    p.replace("N", "first\n2\n3\n");
+    let path = w.path_with_git(
+        r#"save() { printf '%s\n2\n3\n' "$1" > "$FILE.new" && mv "$FILE.new" "$FILE"; }
+case "$1" in
+    push) save second ;;
+    merge-file) if grep -q '^second$' ours; then save third; fi ;;
+esac
+exec git "$@""#,
+    );
+    let file = p.path().join("N");
+    p.folay_env(&["sync", "--on", "change"], &[("PATH", &path), ("FILE", file.as_os_str())]);
+    p.folay(&["sync"]);
+    other.git(&["pull", "-q"]);
+    assert_eq!(other.read("app/N"), "third\n2\nthree\n");
+}
+
+#[test]
 fn an_atomic_undo_after_writing_through_a_link_reaches_the_layer() {
     for place in ["symlink", "hardlink"] {
         let w = World::new();

@@ -419,7 +419,7 @@ impl Session {
             }
             if let Some(entry) = self.plan.entries.get(path)
                 && let Some((Link::Symlink, _)) = placed.link
-                && let Some(step) = self.step(path, entry, &HashSet::new())?
+                && let Some(step) = self.step(path, entry, &HashSet::new(), &mut BTreeMap::new())?
             {
                 steps.push(step);
             } else {
@@ -1172,11 +1172,12 @@ impl Session {
         let mut steps = Vec::new();
         let mut problems = Vec::new();
         let hardlink_handles = self.hardlink_handles();
+        let mut pending = BTreeMap::new();
         for (path, entry) in &self.plan.entries {
             if self.is_blocked(path) || self.plan.parked_path(path) || matches!(entry, Entry::Generated { .. }) {
                 continue;
             }
-            match self.step(path, entry, &hardlink_handles) {
+            match self.step(path, entry, &hardlink_handles, &mut pending) {
                 // Links are checked together, below.
                 Ok(step) => steps.extend(step.filter(|step| {
                     !step.is_done(&self.state) || step.placed.as_ref().is_some_and(|placed| placed.hash.is_link())
@@ -1267,9 +1268,33 @@ impl Session {
         self.state.holders().filter(unused).any(|holder| self.state.edit(holder, path).is_some())
     }
 
+    /// Keep an editor's replacement separate until the shared checkout has committed it. A pull
+    /// for another project can otherwise change the bytes behind the link several times between saves.
+    fn relink(&self, path: &RelPath, from: &Opened, pending: &mut BTreeMap<Holder, BTreeSet<RelPath>>) -> Result<bool> {
+        let Some(history) = from.source.history() else { return Ok(true) };
+        if !self.git.unattended
+            || history.kind != source::Kind::Checkout
+            || !self.state.placed.contains_key(path)
+            || !path.join_to(&self.project.root).is_file()
+        {
+            return Ok(true);
+        }
+        let edits = match pending.entry(from.holder.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(history.uncommitted()?),
+        };
+        Ok(!edits.contains(path))
+    }
+
     /// What to do at a path. Nothing if its layer cannot be used. A path the project un-ignores is never a link, since
     /// git filters files only and would take the link.
-    fn step(&self, path: &RelPath, entry: &Entry, hardlink_handles: &HashSet<FileId>) -> Result<Option<Step>> {
+    fn step(
+        &self,
+        path: &RelPath,
+        entry: &Entry,
+        hardlink_handles: &HashSet<FileId>,
+        pending: &mut BTreeMap<Holder, BTreeSet<RelPath>>,
+    ) -> Result<Option<Step>> {
         let Some((from_name, edits_name)) = entry.layers() else { return Ok(None) };
         let from = self.layer(from_name)?;
         if from.problem.is_some() {
@@ -1321,9 +1346,21 @@ impl Session {
                 && let Some(target) = from.on_disk(path)
                 && !self.state.unignored.contains(path)
             {
-                let action = (!self.files.shows(path, *link, &target)).then(|| Action::Link(*link, target.clone()));
-                let link = Some((*link, self.files.relative(&target)));
-                return step(action, version.clone(), Some(version), link);
+                // An edit merged in a shared checkout may never have been committed. Keep the bytes
+                // that a later atomic save over this link starts from, even after another project pulls.
+                if seen.is_some_and(|placed| placed.hash != version)
+                    && from.source.history().is_some_and(|history| history.kind == source::Kind::Checkout)
+                    && let Some(content) = from.source.read(path)?
+                {
+                    ensure!(content.hash() == version, Newer);
+                    self.state.keep_base(&content)?;
+                }
+                let linked = self.files.shows(path, *link, &target);
+                if linked || self.relink(path, from, pending)? {
+                    let action = (!linked).then(|| Action::Link(*link, target.clone()));
+                    let link = Some((*link, self.files.relative(&target)));
+                    return step(action, version.clone(), Some(version), link);
+                }
             }
             if !retiring
                 && !is_link()

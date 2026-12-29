@@ -1043,3 +1043,42 @@ fn interrupted_work_stays_with_the_branch_and_worktree_that_started_it() {
         assert_eq!(d[0].read("A"), "private");
     }
 }
+
+#[test]
+fn a_pull_in_another_project_cannot_rebase_an_atomic_save_onto_unseen_text() {
+    let (w, d) = devices("checkout", "", &["one", "two"]);
+    let other = w.project("one/other");
+    other.local("stack=['mine']\n[layer.mine]\nfrom='../overlays'\ndir='other'\n");
+    other.folay(&["pull"]);
+    d[0].replace("A", "one\n2\n3\n4\n5\n");
+    d[0].folay(&["pull"]);
+    assert!(d[0].path().join("A").is_symlink());
+    d[0].replace("A", "next\n2\n3\n4\n5\n");
+    change(&d[1], "A", "5", "five");
+    d[1].folay(&["push"]);
+    other.folay(&["pull"]);
+    assert_eq!(w.folder("one/overlays", &[]).read("app/A"), "one\n2\n3\n4\nfive\n");
+    d[0].folay(&["sync"]);
+    assert_eq!(remote(&w, "checkout", "A"), "next\n2\n3\n4\nfive");
+}
+
+#[test]
+fn an_editor_keeps_its_copy_until_the_shared_checkout_commits_the_merge() {
+    let (w, d) = devices("checkout", "pull = ['change']\n", &["one", "two"]);
+    let other = w.project("one/other");
+    other.local("stack=['mine']\n[layer.mine]\nfrom='../overlays'\ndir='other'\n");
+    other.folay(&["pull"]);
+    d[0].replace("A", "one\n2\n3\n4\n5\n");
+    change(&d[1], "A", "5", "five");
+    d[1].folay(&["push"]);
+    d[0].folay(&["sync", "--on", "change"]);
+    assert_eq!(d[0].read("A"), "one\n2\n3\n4\nfive\n");
+    assert!(!d[0].path().join("A").is_symlink());
+    d[0].replace("A", "next\n2\n3\n4\nfive\n");
+    change(&d[1], "A", "five", "last");
+    d[1].folay(&["push"]);
+    other.folay(&["sync"]);
+    d[0].folay(&["sync"]);
+    assert!(d[0].path().join("A").is_symlink());
+    assert_eq!(remote(&w, "checkout", "A"), "next\n2\n3\n4\nlast");
+}

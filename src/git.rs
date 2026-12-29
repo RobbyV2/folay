@@ -30,7 +30,7 @@ pub struct Git {
     pub version: (u32, u32),
     /// Variables that point git at one repository. A hook passes them on, and they would redirect every call here.
     local_env: Vec<String>,
-    unattended: bool,
+    pub unattended: bool,
 }
 
 /// Where a git command works, and the settings it gets.

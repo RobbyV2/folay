@@ -590,15 +590,27 @@ impl Files {
                 #[cfg(unix)]
                 restrict_existing(&file)?;
             }
-            file.set_len(0)?;
-            file.write_all(bytes)?;
-            set_executable(&file, *executable)?;
+            self.write_through(path, file, bytes, *executable)?;
             Ok(true)
         };
         match write() {
             Err(error) if error.downcast_ref().is_some_and(is_missing) => Ok(false),
             written => written.with_context(|| format!("cannot write {path} in {}", self.root.display())),
         }
+    }
+
+    /// A rename can leave this write on an unlinked file. The editor still saw the previous version.
+    fn write_through(&self, path: &RelPath, mut file: File, bytes: &[u8], executable: bool) -> Result<()> {
+        file.set_len(0)?;
+        file.write_all(bytes)?;
+        set_executable(&file, executable)?;
+        let written = file.metadata()?;
+        let same = |current: File| {
+            let at = current.metadata()?;
+            Ok(at.dev() == written.dev() && at.ino() == written.ino())
+        };
+        ensure!(self.inspect(path, same, |_| false)? == Some(true), Newer);
+        Ok(())
     }
 
     /// Puts a new file in the place of what is there, or nothing. If that is cut short, the old one is still there. A
@@ -1116,6 +1128,17 @@ fn set_executable(_: &File, _: bool) -> std::io::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_through_an_open_file_notices_an_atomic_save() {
+        let root = tempfile::tempdir().unwrap();
+        let (files, path) = (Files::open(root.path()).unwrap(), RelPath::parse("N").unwrap());
+        let open = files.dir.create("N").unwrap();
+        files.replace(&path, &Content::text("later")).unwrap();
+        let error = files.write_through(&path, open, b"merged", false).unwrap_err();
+        assert!(error.is::<Newer>());
+        assert_eq!(files.read(&path).unwrap(), Some(Content::text("later")));
+    }
 
     #[test]
     fn a_file_has_no_stamp_while_a_change_could_leave_the_same() {

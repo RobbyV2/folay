@@ -871,16 +871,22 @@ impl Session {
         before: Option<&Content>,
         now: Option<&Content>,
     ) -> Result<()> {
-        let holder = self.holder(name)?.clone();
-        if let Some(before) = before
-            && let Some(now) = now
-            && let Some(placed) = path.and_then(|path| self.state.placed.get_mut(&path))
-            && placed.link.is_some()
-            && let Some((from, version)) = &mut placed.version
-            && *from == holder
-        {
-            (*version, placed.hash) = (before.hash(), now.hash());
+        let (Some(path), Some(before), Some(now)) = (path, before, now) else { return Ok(()) };
+        let Some(placed) = self.state.placed.get(&path) else { return Ok(()) };
+        let Some((from, version)) = &placed.version else { return Ok(()) };
+        if placed.link.is_none() || from != self.holder(name)? {
+            return Ok(());
+        }
+        // More than one pull may finish before the project sees the result. Keep the first base.
+        let preserve = *version != placed.hash || self.state.base(version)?.is_some();
+        if !preserve {
             self.state.keep_base(before)?;
+        }
+        if let Some(placed) = self.state.placed.get_mut(&path) {
+            if !preserve && let Some((_, version)) = &mut placed.version {
+                *version = before.hash();
+            }
+            placed.hash = now.hash();
         }
         Ok(())
     }
