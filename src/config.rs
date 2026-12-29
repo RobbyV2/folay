@@ -90,39 +90,164 @@ pub struct Layer<A = Accept> {
     pub write: bool,
     pub git: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
-    #[serde(deserialize_with = "deserialize_triggers")]
-    pub pull: Vec<Trigger>,
-    #[serde(deserialize_with = "deserialize_triggers")]
-    pub push: Vec<Trigger>,
+    /// More remotes with the same history, by the names git has or gets for them.
+    pub remotes: BTreeMap<RemoteName, Remote>,
+    pub pull: When,
+    pub push: When,
     pub accept: A,
 }
 
-fn deserialize_triggers<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<Trigger>, D::Error> {
-    struct TriggersVisitor;
-    impl<'de> serde::de::Visitor<'de> for TriggersVisitor {
-        type Value = Vec<Trigger>;
+impl<A> Layer<A> {
+    pub fn remote_keys(&self) -> impl Iterator<Item = RemoteKey> {
+        std::iter::once(None).chain(self.remotes.keys().cloned().map(Some))
+    }
 
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a list of triggers or a comma-separated trigger string")
-        }
+    /// What each remote is pulled from and pushed to for.
+    pub fn triggers(&self) -> impl Iterator<Item = (RemoteKey, Flow, &Trigger)> {
+        self.remote_keys().flat_map(move |key| {
+            [Flow::Pull, Flow::Push].into_iter().flat_map(move |flow| {
+                let key = key.clone();
+                self.when(&key, flow).triggers().iter().map(move |trigger| (key.clone(), flow, trigger))
+            })
+        })
+    }
 
-        fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<Self::Value, E> {
-            text.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| Trigger::parse(s).map_err(E::custom))
-                .collect()
-        }
+    pub fn is_fallback(&self, remote: &RemoteKey) -> bool {
+        remote.as_ref().and_then(|name| self.remotes.get(name)).is_some_and(|remote| remote.fallback)
+    }
 
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
-            let mut out = Vec::new();
-            while let Some(item) = seq.next_element::<Trigger>()? {
-                out.push(item);
-            }
-            Ok(out)
+    pub fn when(&self, remote: &RemoteKey, flow: Flow) -> &When {
+        let own = remote.as_ref().and_then(|name| self.remotes.get(name));
+        match flow {
+            Flow::Pull => own.and_then(|own| own.pull.as_ref()).unwrap_or(&self.pull),
+            Flow::Push => own.and_then(|own| own.push.as_ref()).unwrap_or(&self.push),
         }
     }
-    deserializer.deserialize_any(TriggersVisitor)
+}
+
+/// Another remote of a layer. What it leaves out is as for the layer.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Remote {
+    /// Its address. Without one it is the remote that the repository's own git config has under this name.
+    pub from: Option<String>,
+    /// Its branch.
+    pub r#ref: Option<String>,
+    pub pull: Option<When>,
+    pub push: Option<When>,
+    /// Used only while no other remote of the layer can be.
+    pub fallback: bool,
+}
+
+/// A remote of a layer by its name in the settings. The one of `from` has none, unless they name it too.
+pub type RemoteKey = Option<RemoteName>;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct RemoteName(String);
+
+impl RemoteName {
+    pub fn parse(text: &str) -> Result<Self> {
+        let fits = text.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        ensure!(fits, "{text:?} is not a name for a remote: use letters, digits, - and _");
+        Ok(Self(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for RemoteName {
+    type Error = anyhow::Error;
+
+    fn try_from(text: String) -> Result<Self> {
+        Self::parse(&text)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Flow {
+    Pull,
+    Push,
+}
+
+impl Flow {
+    pub fn with(self, remote: &str) -> String {
+        match self {
+            Self::Pull => format!("pull from {remote}"),
+            Self::Push => format!("push to {remote}"),
+        }
+    }
+}
+
+impl fmt::Display for Flow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Pull => "pull",
+            Self::Push => "push",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum When {
+    /// `false`: not by hand either.
+    Never,
+    /// Without being asked only for these.
+    On(Vec<Trigger>),
+}
+
+impl Default for When {
+    fn default() -> Self {
+        Self::On(Vec::new())
+    }
+}
+
+impl When {
+    pub fn triggers(&self) -> &[Trigger] {
+        match self {
+            Self::Never => &[],
+            Self::On(triggers) => triggers,
+        }
+    }
+
+    /// Whether it is time. `None` stands for somebody who asks by hand.
+    pub fn is_due(&self, fired: Option<&BTreeSet<Trigger>>) -> bool {
+        *self != Self::Never && fired.is_none_or(|fired| self.triggers().iter().any(|trigger| fired.contains(trigger)))
+    }
+}
+
+impl<'de> Deserialize<'de> for When {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct WhenVisitor;
+        impl<'de> serde::de::Visitor<'de> for WhenVisitor {
+            type Value = When;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a list of triggers, a comma-separated trigger string or false")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<When, E> {
+                if value { Err(E::invalid_value(serde::de::Unexpected::Bool(value), &self)) } else { Ok(When::Never) }
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<When, E> {
+                let names = text.split(',').map(str::trim).filter(|name| !name.is_empty());
+                names.map(|name| Trigger::parse(name).map_err(E::custom)).collect::<Result<_, _>>().map(When::On)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<When, A::Error> {
+                let mut triggers = Vec::new();
+                while let Some(trigger) = seq.next_element()? {
+                    triggers.push(trigger);
+                }
+                Ok(When::On(triggers))
+            }
+        }
+        deserializer.deserialize_any(WhenVisitor)
+    }
 }
 
 /// What git starts folay for.
@@ -822,9 +947,14 @@ fn merge(places: &Places, layers: &[LayerName], set: &[String]) -> Result<config
         let layers = document.get("layer").and_then(Item::as_table_like).into_iter().flat_map(TableLike::iter);
         let mut own = String::new();
         for (name, layer) in layers {
-            for key in ["pull", "push"] {
-                if let Some(triggers) = layer.get(key) {
-                    own = edited(&own, &format!("layer.{}.{key}", quoted(name)), Some(triggers.to_string().trim()))?;
+            let name = format!("layer.{}", quoted(name));
+            let remotes = layer.get("remotes").and_then(Item::as_table_like).into_iter().flat_map(TableLike::iter);
+            let remotes = remotes.map(|(remote, item)| (format!("{name}.remotes.{}", quoted(remote)), item));
+            for (at, item) in std::iter::once((name.clone(), layer)).chain(remotes) {
+                for key in ["pull", "push"] {
+                    if let Some(triggers) = item.get(key) {
+                        own = edited(&own, &format!("{at}.{key}"), Some(triggers.to_string().trim()))?;
+                    }
                 }
             }
         }
@@ -910,10 +1040,14 @@ fn read<A: Default + DeserializeOwned>(file: &Path) -> Result<Config<A>> {
 fn flatten(key: String, value: Value, settings: &mut Vec<Setting>) -> Result<()> {
     let from = origin(&value);
     match value.kind {
-        ValueKind::Table(table) => {
+        ValueKind::Table(table) if !table.is_empty() => {
             for (name, value) in table {
                 flatten(format!("{key}.{}", quoted(&name)), value, settings)?;
             }
+        }
+        // A remote that git's own config describes has nothing else to say. Only values know their file.
+        ValueKind::Table(_) => {
+            settings.push(Setting { key, value: serde_json::json!({}), from: "a config file".to_owned() });
         }
         _ => settings.push(Setting { key, value: value.try_deserialize()?, from }),
     }
@@ -1169,7 +1303,8 @@ mod tests {
         assert_eq!(config.paths.keys().collect::<Vec<_>>(), ["B", "docs/", "notes"]);
         assert_eq!(config.paths["B"], Rule::Off);
         let layer = &config.layer[&LayerName::parse("x").unwrap()];
-        assert!(layer.place == Some(Place::Copy) && layer.pull.len() == 1 && joined_text.starts_with("# mine"));
+        assert!(layer.place == Some(Place::Copy) && layer.pull.triggers().len() == 1);
+        assert!(joined_text.starts_with("# mine"));
 
         let base = "[layer.x]\nplace = 'copy'\n[env]\nA = '1'\n";
         let (one, two) = (base.replace("'copy'", "'symlink'"), base.replace("'1'", "'2'"));

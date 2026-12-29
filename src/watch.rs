@@ -17,7 +17,8 @@ use walkdir::WalkDir;
 
 use crate::cli::Cli;
 use crate::config::{
-    Config, GeneratorSpec, GitEvent, Layer, LayerName, Loaded, Places, Rule, TemplateRef, Trigger, user_config_dir,
+    Config, Flow, GeneratorSpec, GitEvent, Layer, LayerName, Loaded, Places, RemoteKey, RemoteName, Rule, TemplateRef,
+    Trigger, user_config_dir,
 };
 use crate::files::{self, Hash};
 use crate::git::{Git, Repo};
@@ -27,7 +28,7 @@ use crate::project::{Project, Tracked};
 use crate::session::{FileId, file_id};
 use crate::source;
 use crate::state::{Edited, Holder, State};
-use crate::sync::{Due, concerned, end_on_signal, may_start, speaking_for, sync};
+use crate::sync::{Due, Via, end_on_signal, may_start, speaking_for, sync};
 use crate::template::Engine;
 
 /// Between two looks at the user config, the projects it names and their settings.
@@ -46,7 +47,8 @@ enum Message {
 }
 
 /// What a round is wanted for. `None` saves edits and asks no remote, so that one which hangs cannot keep them unsaved.
-type Round = Option<Trigger>;
+/// Each remote has rounds of its own, with their own pace after a failure, so that none of them waits for another.
+type Round = Option<(Trigger, RemoteKey)>;
 
 /// A time to wait from a moment on. Time asleep counts, and a clock that was set back ends it.
 #[derive(Clone, Copy)]
@@ -155,7 +157,7 @@ pub fn watch(cli: &Cli, paths: &[PathBuf], debounce_ms: u64) -> Result<()> {
                     }
                     Message::Done(root, round, result) => {
                         if let Some(project) = projects.get_mut(&root) {
-                            project.finish(round, result, now);
+                            project.finish(&round, result, now);
                             if project.is_lost && !project.is_running() {
                                 look.wait = Duration::ZERO;
                             }
@@ -179,7 +181,7 @@ fn finish_all(receiver: &Receiver<Message>, projects: &mut BTreeMap<PathBuf, Wat
         if let Message::Done(root, round, result) = receiver.recv()?
             && let Some(project) = projects.get_mut(&root)
         {
-            project.finish(round, result, SystemTime::now());
+            project.finish(&round, result, SystemTime::now());
         }
     }
     Ok(())
@@ -247,11 +249,13 @@ impl Watch<'_> {
             println!("Would watch {} (debounce {}ms)", root.display(), self.debounce.as_millis());
             let loaded = Loaded::new(&Places::of(project)?, &self.cli.set)?;
             for (name, layer) in loaded.layers() {
-                for trigger in &layer.pull {
-                    println!("  pull {name} on {trigger}");
-                }
-                for trigger in &layer.push {
-                    println!("  push {name} on {trigger}");
+                for (key, flow, trigger) in layer.triggers() {
+                    let what = match &key {
+                        None => format!("{flow} {name}"),
+                        Some(remote) => format!("{} for {name}", flow.with(remote.as_str())),
+                    };
+                    let condition = if layer.is_fallback(&key) { " while no other remote can be reached" } else { "" };
+                    println!("  {what} on {trigger}{condition}");
                 }
             }
         }
@@ -271,19 +275,19 @@ struct Watched {
     outside: BTreeMap<PathBuf, Outside>,
     /// The folders of layers that have `change`.
     sources: BTreeSet<PathBuf>,
-    /// The layers that get an edit as soon as it is saved.
-    push: Vec<LayerName>,
+    /// The layers that get an edit as soon as it is saved, by the remote that they send it to.
+    push: BTreeMap<RemoteKey, BTreeSet<LayerName>>,
     /// The path rules, without any layer.
     plan: Plan,
     /// `None` after they changed.
     records: Option<Records>,
-    /// The saved edits that fired `change`.
-    edits: Edits,
+    /// The saved edits that fired `change` for each remote.
+    edits: BTreeMap<RemoteKey, Edits>,
     head: Head,
     /// Set when the settings or HEAD may have changed.
     stale: bool,
     /// The triggers that layers name, with a timer for those that nothing else fires.
-    clocks: BTreeMap<Trigger, Option<Timer>>,
+    clocks: BTreeMap<(Trigger, RemoteKey), Option<Timer>>,
     wanted: BTreeMap<Round, Pending>,
     /// New folders, and when to look into them. Until then the system may not report yet what appears there.
     appeared: Option<(Timer, BTreeSet<PathBuf>)>,
@@ -317,10 +321,10 @@ impl Watched {
             watcher,
             outside: BTreeMap::new(),
             sources: BTreeSet::new(),
-            push: Vec::new(),
+            push: BTreeMap::new(),
             plan: Plan::default(),
             records: None,
-            edits: Edits::new(),
+            edits: BTreeMap::new(),
             stale: true,
             clocks: BTreeMap::new(),
             wanted: BTreeMap::new(),
@@ -343,10 +347,10 @@ impl Watched {
     /// Notes a trigger that has a use here.
     fn want(&mut self, round: Round, now: SystemTime, wait: Duration) {
         // Without a layer for it, a checkout still has to put back what the other branch replaced.
-        let has_use = match round {
-            None | Some(Trigger::Git(GitEvent::Checkout)) if self.project.shared.is_dir() => true,
+        let has_use = match &round {
+            None | Some((Trigger::Git(GitEvent::Checkout), None)) if self.project.shared.is_dir() => true,
             None => false,
-            Some(trigger) => self.clocks.contains_key(&trigger),
+            Some(round) => self.clocks.contains_key(round),
         };
         if has_use {
             let pending = self.wanted.entry(round).or_default();
@@ -356,6 +360,14 @@ impl Watched {
             if !pending.running {
                 pending.retry = Duration::ZERO;
             }
+        }
+    }
+
+    /// The same for every remote.
+    fn fire(&mut self, trigger: Trigger, now: SystemTime, wait: Duration) {
+        let named: BTreeSet<_> = self.clocks.keys().filter(|(fired, _)| *fired == trigger).cloned().collect();
+        for round in &named | &BTreeSet::from([(trigger, None)]) {
+            self.want(Some(round), now, wait);
         }
     }
 
@@ -374,20 +386,22 @@ impl Watched {
             self.want(None, now, Duration::ZERO);
         }
         self.note_edits(now);
-        for (trigger, clock) in self.clocks.clone() {
-            if clock.is_some_and(|clock| clock.is_over(now)) && !self.wanted.contains_key(&Some(trigger)) {
-                self.want(Some(trigger), now, Duration::ZERO);
+        for (round, clock) in self.clocks.clone() {
+            let round = Some(round);
+            if clock.is_some_and(|clock| clock.is_over(now)) && !self.wanted.contains_key(&round) {
+                self.want(round, now, Duration::ZERO);
             }
         }
         loop {
             // Saving is short and goes first. Another round would only wait for the same lock.
             let is_saving = self.wanted.get(&None).is_some_and(|pending| pending.running);
             let waiting = self.wanted.iter().filter(|_| !is_saving);
-            let next = waiting.filter_map(|(round, pending)| Some((pending.left(now)?, *round))).min();
+            let next = waiting.filter_map(|(round, pending)| Some((pending.left(now)?, round.clone()))).min();
             match next {
                 Some((Duration::ZERO, round)) => self.start(watch, round, now),
                 next => {
-                    let idle = self.clocks.iter().filter(|(trigger, _)| !self.wanted.contains_key(&Some(**trigger)));
+                    let is_idle = |round: &(Trigger, RemoteKey)| !self.wanted.contains_key(&Some(round.clone()));
+                    let idle = self.clocks.iter().filter(|(round, _)| is_idle(round));
                     let look = self.appeared.as_ref().map(|(timer, _)| *timer);
                     let timers = idle.filter_map(|(_, clock)| *clock).chain(look).map(|timer| timer.left(now));
                     return timers.chain(next.map(|(left, _)| left)).min().unwrap_or(LOOK);
@@ -398,37 +412,49 @@ impl Watched {
 
     /// An edit fires `change` once it is saved, whoever saved it.
     fn note_edits(&mut self, now: SystemTime) {
-        if self.wanted.get(&Some(Trigger::Change)).is_some_and(|pending| pending.running) {
-            return;
+        for (remote, layers) in self.push.clone() {
+            let round = Some((Trigger::Change, remote.clone()));
+            if self.wanted.get(&round).is_some_and(|pending| pending.running) {
+                continue;
+            }
+            let mut edits = self.records().edits.clone();
+            edits.retain(|(holder, _), _| layers.iter().any(|layer| holder.is_of(layer)));
+            let before = self.edits.get(&remote);
+            if edits.iter().any(|(path, edit)| before.and_then(|before| before.get(path)) != Some(edit)) {
+                self.want(round, now, Duration::ZERO);
+            }
+            self.edits.insert(remote, edits);
         }
-        let mut edits = self.records().edits.clone();
-        edits.retain(|(holder, _), _| self.push.iter().any(|layer| holder.is_of(layer)));
-        if edits.iter().any(|(path, edit)| self.edits.get(path) != Some(edit)) {
-            self.want(Some(Trigger::Change), now, Duration::ZERO);
-        }
-        self.edits = edits;
     }
 
     fn start(&mut self, watch: &Watch, round: Round, now: SystemTime) {
         let Some(pending) = self.wanted.get_mut(&round) else { return };
         *pending = Pending { running: true, retry: pending.retry, ..Pending::default() };
-        if let Some(Some(clock)) = round.and_then(|trigger| self.clocks.get_mut(&trigger)) {
+        if let Some(Some(clock)) = round.as_ref().and_then(|round| self.clocks.get_mut(round)) {
             clock.since = now;
         }
         let (root, set, isolate) = (self.project.root.clone(), watch.cli.set.clone(), watch.isolate);
         let (sender, children) = (watch.sender.clone(), watch.children.clone());
         std::thread::spawn(move || {
-            let due = Due::Fired(round.into_iter().collect());
-            let run = || if isolate { sync_apart(&children, &root, &set, &due) } else { sync(&root, &set, &due, now) };
+            let (trigger, via) =
+                round.clone().map_or((None, Via::All), |(trigger, key)| (Some(trigger), Via::One(key)));
+            let due = Due::Fired(trigger.into_iter().collect());
+            let run = || {
+                if isolate {
+                    sync_apart(&children, &root, &set, trigger, &via)
+                } else {
+                    sync(&root, &set, &due, &via, now)
+                }
+            };
             let result = speaking_for(&root, || catch_unwind(AssertUnwindSafe(run)));
             let result = result.unwrap_or_else(|_| Err(anyhow!("the round broke off")));
             let _ = sender.send(Message::Done(root, round, result));
         });
     }
 
-    fn finish(&mut self, round: Round, result: Result<Vec<String>>, now: SystemTime) {
+    fn finish(&mut self, round: &Round, result: Result<Vec<String>>, now: SystemTime) {
         self.records = None;
-        let Some(pending) = self.wanted.get_mut(&round) else { return };
+        let Some(pending) = self.wanted.get_mut(round) else { return };
         pending.running = false;
         let result = result.map(|notices| {
             let notices: BTreeSet<_> = notices.into_iter().collect();
@@ -437,14 +463,22 @@ impl Watched {
             self.notices = notices;
         });
         match result {
-            Ok(()) if pending.quiet.is_none() => {
-                self.wanted.remove(&round);
+            Ok(()) => {
+                if pending.quiet.is_none() {
+                    self.wanted.remove(round);
+                } else {
+                    pending.retry = Duration::ZERO;
+                }
+                // What came from one remote is a change for the others.
+                if self.push.keys().any(Option::is_some) && round.as_ref().is_some_and(|(by, _)| *by != Trigger::Change)
+                {
+                    self.fire(Trigger::Change, now, Duration::ZERO);
+                }
             }
-            Ok(()) => pending.retry = Duration::ZERO,
             Err(error) => {
                 // A clash can wait for days, and the clock of the trigger goes on.
-                let clock =
-                    round.and_then(|trigger| *self.clocks.get(&trigger)?).map_or(LAST_RETRY, |clock| clock.wait);
+                let clock = round.as_ref().and_then(|round| *self.clocks.get(round)?);
+                let clock = clock.map_or(LAST_RETRY, |clock| clock.wait);
                 pending.retry = (pending.retry * 2).max(FIRST_RETRY).min(clock.min(LAST_RETRY));
                 // A round that git undid has raised events of its own, and they would repeat it at once.
                 if round.is_some() || pending.quiet.is_none() {
@@ -470,7 +504,7 @@ impl Watched {
         self.is_lost |= event.need_rescan();
         for path in &event.paths {
             if *path == self.project.watched() && matches!(event.kind, EventKind::Modify(_)) {
-                self.want(Some(Trigger::Git(GitEvent::Commit)), now, Duration::ZERO);
+                self.fire(Trigger::Git(GitEvent::Commit), now, Duration::ZERO);
                 continue;
             }
             // A folder that comes back is another one and has to be watched anew.
@@ -486,7 +520,7 @@ impl Watched {
             }
             // An edit through a link is in its layer at once, and there is nothing to save.
             if self.records().links.contains(path) || self.sources.iter().any(|source| below(source, path).is_some()) {
-                self.want(Some(Trigger::Change), now, watch.debounce);
+                self.fire(Trigger::Change, now, watch.debounce);
             }
             if below(&self.project.own.join("working"), path).is_some() {
                 self.want(None, now, watch.debounce);
@@ -555,7 +589,7 @@ impl Watched {
             || self.head.branch.is_none() && before.commit != self.head.commit;
         for (event, is_true) in [(GitEvent::Commit, has_commit), (GitEvent::Checkout, has_moved)] {
             if is_true {
-                self.want(Some(Trigger::Git(event)), now, Duration::ZERO);
+                self.fire(Trigger::Git(event), now, Duration::ZERO);
             }
         }
     }
@@ -568,33 +602,38 @@ impl Watched {
         self.plan = plan::resolve(&[], &loaded.config.paths, &loaded.config.provider, &Tracked::default())?;
 
         let engine = Engine::new(&self.project.names(&watch.git)?, &loaded.config.env);
-        let layers = concerned(&loaded, &BTreeSet::from([Trigger::Change]));
-        let both = layers.pull.iter().chain(&layers.push).filter_map(|name| loaded.config.layer.get(name));
+        let has_change = |layer: &Layer| layer.triggers().any(|(_, _, trigger)| *trigger == Trigger::Change);
+        let changing = loaded.layers().filter(|(_, layer)| has_change(layer));
         let (folders, asks): (Vec<_>, Vec<_>) =
-            both.map(|layer| locate(&watch.git, &self.project, &engine, layer)).unzip();
-        self.push = layers.push;
+            changing.map(|(_, layer)| locate(&watch.git, &self.project, &engine, layer)).unzip();
+        self.push.clear();
         self.sources = folders.into_iter().flatten().collect();
         let has_missed = self.follow();
         let asks = asks.contains(&true)
             || self.sources.iter().any(|source| self.outside.get(source).is_some_and(|there| !there.is_watched));
 
         let before = std::mem::take(&mut self.clocks);
-        for (_, layer) in loaded.layers() {
-            for trigger in layer.pull.iter().chain(&layer.push) {
+        for (name, layer) in loaded.layers() {
+            // A fallback is used in the rounds of those that cannot be reached.
+            for (key, flow, trigger) in layer.triggers().filter(|(key, ..)| !layer.is_fallback(key)) {
                 let wait = match trigger {
                     Trigger::Git(_) => None,
-                    Trigger::Change => asks.then_some(ASK),
+                    Trigger::Change => (asks || key.is_some()).then_some(ASK),
                     Trigger::Every(interval) => Some(*interval),
                 };
-                let since = before.get(trigger).copied().flatten().map_or(now, |clock| clock.since);
-                self.clocks.insert(*trigger, wait.map(|wait| Timer { since, wait }));
+                if (flow, trigger) == (Flow::Push, &Trigger::Change) {
+                    self.push.entry(key.clone()).or_default().insert(name.clone());
+                }
+                let round = (*trigger, key);
+                let since = before.get(&round).copied().flatten().map_or(now, |clock| clock.since);
+                self.clocks.insert(round, wait.map(|wait| Timer { since, wait }));
             }
         }
         // What happened before a trigger was known or a folder was watched is still to be sent and fetched.
-        for trigger in self.clocks.keys().copied().collect::<Vec<_>>() {
-            let is_new = !before.contains_key(&trigger) && !matches!(trigger, Trigger::Git(_));
-            if is_new || has_missed && trigger == Trigger::Change {
-                self.want(Some(trigger), now, Duration::ZERO);
+        for round in self.clocks.keys().cloned().collect::<Vec<_>>() {
+            let is_new = !before.contains_key(&round) && !matches!(round.0, Trigger::Git(_));
+            if is_new || has_missed && round.0 == Trigger::Change {
+                self.want(Some(round), now, Duration::ZERO);
             }
         }
         Ok(())
@@ -631,12 +670,19 @@ impl Watched {
 }
 
 /// The same as [`sync`] in a process of its own.
-fn sync_apart(children: &Children, root: &Path, set: &[String], due: &Due) -> Result<Vec<String>> {
+fn sync_apart(
+    children: &Children,
+    root: &Path,
+    set: &[String],
+    trigger: Option<Trigger>,
+    via: &Via,
+) -> Result<Vec<String>> {
     let mut command = Command::new(files::program()?);
     command.arg("-C").arg(root).args(set.iter().flat_map(|setting| ["-c", setting])).arg("sync");
-    if let Due::Fired(fired) = due {
-        // Without a value it stands for no trigger at all.
-        command.arg("--on").args(fired.iter().map(Trigger::to_string));
+    // Without a value it stands for no trigger at all.
+    command.arg("--on").args(trigger.map(|trigger| trigger.to_string()));
+    if let Via::One(key) = via {
+        command.arg(format!("--remote={}", key.as_ref().map_or("", RemoteName::as_str)));
     }
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // The watcher passes a signal of the terminal on, and two of them would break the round off.

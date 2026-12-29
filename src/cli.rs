@@ -70,6 +70,10 @@ pub enum Command {
         /// Only layers with this trigger: checkout, commit, change or an interval. Without a value only save edits
         #[arg(long, value_name = "TRIGGER", num_args = 0..=1, value_parser = Trigger::parse)]
         on: Option<Vec<Trigger>>,
+
+        /// Only with this remote of the layers
+        #[arg(long, value_name = "NAME")]
+        remote: Option<String>,
     },
 
     /// Watch projects, save edits and run the `pull` and `push` triggers of their layers
@@ -195,6 +199,10 @@ pub enum Overlay {
     Pull {
         /// Only these layers
         layers: Vec<String>,
+
+        /// Only from this remote
+        #[arg(long, value_name = "NAME")]
+        remote: Option<String>,
     },
 
     /// Send edits to their layers
@@ -205,6 +213,10 @@ pub enum Overlay {
         /// The message of the commit
         #[arg(short, long)]
         message: Option<String>,
+
+        /// Only to this remote
+        #[arg(long, value_name = "NAME")]
+        remote: Option<String>,
     },
 
     /// Run git on a layer
@@ -264,7 +276,16 @@ pub enum Overlay {
   folay config --origin
   folay config --to local 'paths."notes/"' '["team"]'
   folay config --to local --unset 'paths."notes/"'
-  folay config --to local layer.mine.pull '["checkout", "15m"]'"#)]
+  folay config --to local layer.mine.pull '["checkout", "15m"]'
+
+More remotes of a layer, which folay keeps equal. One is enough to go on:
+  folay config layer.mine.remotes.backup.from git@host:me/overlays.git
+  folay config --to local layer.mine.remotes.github {}      (as the checkout's git config has it)
+
+They have the settings of the layer unless they get their own:
+  folay config layer.mine.remotes.backup.ref main           (the branch there)
+  folay config layer.mine.remotes.backup.push '["1h"]'      (pull and push: triggers, or false for never)
+  folay config layer.mine.remotes.backup.fallback true      (only while no other can be reached)"#)]
     Config(ConfigArgs),
 }
 
@@ -309,6 +330,10 @@ pub struct CloneArgs {
     /// Where to write this: local, user or a layer
     #[arg(long, value_name = "PLACE")]
     pub to: Option<String>,
+
+    /// Another remote with the same history, kept equal to the source. Without an address, one the checkout has
+    #[arg(long, value_name = "NAME=ADDRESS")]
+    pub remote: Vec<String>,
 }
 
 #[derive(Args)]

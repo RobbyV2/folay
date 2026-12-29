@@ -206,6 +206,11 @@ impl Session {
         let both = before.and_then(|before| self.git.merge_file(content, Some(&before), &merged, "", None).ok());
         let both = both.filter(|both| !is_marked(both));
         if both.is_none() {
+            let now = self.layer(edits)?.source.read(path).ok().flatten().as_ref().map(Content::hash);
+            if !matches!(self.state.edit(&holder, path), Some(Edit::Changed { base }) if *base == now) {
+                // Another remote has it, and nobody saw it here yet.
+                self.keep_aside(&holder, path, &merged)?;
+            }
             self.state.forget(&holder, path)?;
         }
         Ok(both)

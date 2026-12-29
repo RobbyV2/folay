@@ -452,7 +452,7 @@ pub fn lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn lock_file(path: &Path) -> Result<File> {
+pub fn lock_file(path: &Path) -> Result<File> {
     let mut options = File::options();
     options.create(true).read(true).write(true).truncate(false);
     options.open(path).with_context(|| format!("cannot open {}", path.display()))

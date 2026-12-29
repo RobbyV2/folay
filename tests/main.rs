@@ -13,6 +13,7 @@ mod integrations;
 mod offers;
 mod project;
 mod providers;
+mod remotes;
 mod robust;
 mod safety;
 mod sparse;

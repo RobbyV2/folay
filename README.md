@@ -45,4 +45,15 @@ The watcher sends edits after a short pause and checks the remote about once a m
 
 Folay merges independent edits. When edits overlap, `folay status` names the file. Run `folay pull`, resolve the marked lines and run `folay push`.
 
+## Several remotes
+
+A layer can have more than one remote. Folay keeps them equal, and any one of them is enough to go on.
+
+```sh
+folay config layer.overlays.remotes.backup.from https://other.example/me/overlays.git
+folay push overlays
+```
+
+A remote that was down gets what it missed. If two of them have new commits, folay merges them, and `folay status` names what clashes. Each can have its own branch and triggers, be for reading or writing only, or be a fallback. See `folay config --help`.
+
 Run `folay --help` to see all commands, and run `folay config --origin` to show every setting and where it comes from.

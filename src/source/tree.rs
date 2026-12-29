@@ -7,6 +7,7 @@ use anyhow::Result;
 use super::folder::Folder;
 use super::history::{AsideTarget, History, Kind, Origin, Pushed, UpstreamFork};
 use super::{Edits, Failed, Source};
+use crate::config::{self, RemoteKey};
 use crate::files::{Content, Hash};
 use crate::git::{Git, Repo};
 use crate::path::{Pattern, RelPath};
@@ -29,12 +30,13 @@ impl Tree {
         dir: Option<RelPath>,
         origin: Option<Origin>,
         upstream_fork: Option<UpstreamFork>,
+        remotes: BTreeMap<RemoteKey, config::Remote>,
         aside: AsideTarget,
     ) -> Self {
         let folder = Folder::new(repo.work_tree.clone(), dir.as_ref());
         let kind = if origin.is_some() { Kind::Own } else { Kind::Checkout };
         Self {
-            history: History::new(git, repo, dir, kind, upstream_fork, aside),
+            history: History::new(git, repo, dir, kind, upstream_fork, remotes, aside),
             folder,
             origin,
             links: OnceLock::new(),

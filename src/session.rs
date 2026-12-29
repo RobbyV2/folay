@@ -2,7 +2,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use tempfile::TempDir;
@@ -18,9 +18,9 @@ use crate::path::RelPath;
 use crate::place::{self, Action, Step};
 use crate::plan::{self, CONFIG, Entry, Generator, LayerView, Link, Plan, Root};
 use crate::project::{GitIsWriting, IndexMode, Project, ProjectLock, Tracked, joined};
-use crate::source::{self, Answers, Opened, command};
-use crate::state::{Edit, Edited, Holder, Placed, State};
-use crate::status::{LayerStatus, Mark, PathStatus, Status};
+use crate::source::{self, Answers, Opened, Remote, command};
+use crate::state::{Edit, Edited, Failure, Holder, Placed, State};
+use crate::status::{LayerStatus, Mark, PathStatus, RemoteStatus, Status};
 use crate::template::Engine;
 
 // A Unix handle per hardlink would exhaust the process's open-file limit. Windows file IDs require a live handle.
@@ -1525,7 +1525,7 @@ impl Session {
                     }
                     if self.is_clash(edits, path)?
                         || clashes.contains(path)
-                        || self.state.auto_clashes.get(layer).is_some_and(|p| p.contains(path))
+                        || self.failures(layer).any(|failure| failure.clashes.contains(path))
                         || self.state.override_clashes.contains_key(path)
                     {
                         marks.push(Mark::Clash);
@@ -1561,7 +1561,7 @@ impl Session {
             "no matching paths in the overlay"
         );
         let status = Status {
-            layers: self.layer_status(),
+            layers: self.layer_status()?,
             paths,
             removed,
             left,
@@ -1595,25 +1595,61 @@ impl Session {
         Ok(removed)
     }
 
-    fn layer_status(&self) -> Vec<LayerStatus> {
-        let of = |name: &LayerName| LayerStatus {
-            name: name.clone(),
-            from: self.config.config.layer.get(name).and_then(|layer| layer.from.clone()),
-            problem: self.layers.get(name).and_then(|layer| layer.problem.clone()),
-            failed: self
-                .state
-                .failed
-                .get(name)
-                .into_iter()
-                .flatten()
-                .map(|(what, why)| format!("{what}: {why}"))
-                .chain(
-                    self.layers
-                        .get(name)
-                        .and_then(|layer| layer.source.history()?.ensure_no_merge().err())
-                        .map(|waits| format!("{waits:#}")),
-                )
-                .collect(),
+    /// What the user should know although nothing failed.
+    pub fn notices(&self) -> Vec<String> {
+        let unused = self.layers.iter().filter_map(|(name, layer)| {
+            let names = layer.source.history()?.unused().ok().filter(|names| !names.is_empty())?.join(", ");
+            Some(format!("{name}: git's {names} is not used, since the settings name other remotes. Name it there too if you want it"))
+        });
+        self.offers.iter().map(Offer::notice).chain(unused).collect()
+    }
+
+    /// What failed with the remotes that a layer still has.
+    pub fn failures(&self, name: &LayerName) -> impl Iterator<Item = &Failure> {
+        let own = self.layers.get(name).and_then(|layer| layer.source.history()?.own().ok()).unwrap_or_default();
+        self.state.failing.get(name).into_iter().flatten().filter(move |failure| match &failure.remote {
+            Remote::Own(key) => own.is_empty() || own.iter().any(|own| own.key == *key),
+            Remote::Upstream => true,
+        })
+    }
+
+    fn layer_status(&self) -> Result<Vec<LayerStatus>> {
+        let of = |name: &LayerName| {
+            let (settings, layer) = (self.config.config.layer.get(name), self.layers.get(name));
+            let history = layer.and_then(|layer| layer.source.history());
+            let own = history.map_or(Ok(Default::default()), source::History::own)?;
+            let distances = history.filter(|_| own.len() > 1).map(source::History::distances).transpose()?;
+            let mut failed: Vec<_> = self.failures(name).collect();
+            let mut remotes = Vec::new();
+            for (own, counts) in distances.unwrap_or_default() {
+                let is_its = |failure: &&Failure| failure.remote == Remote::Own(own.key.clone());
+                let (its, others): (Vec<_>, Vec<_>) = failed.into_iter().partition(is_its);
+                failed = others;
+                // It is silent to a pull and to a push for one reason.
+                let silent =
+                    its.iter().filter(|failure| failure.is_silent).min_by_key(|failure| failure.since).copied();
+                let its = its.into_iter().filter(|failure| !failure.is_silent).chain(silent);
+                let settings = own.key.as_ref().and_then(|key| settings?.remotes.get(key));
+                remotes.push(RemoteStatus {
+                    name: own.name().to_owned(),
+                    from: settings.and_then(|remote| remote.from.clone()),
+                    is_fallback: settings.is_some_and(|remote| remote.fallback),
+                    ahead: counts.map(|[ahead, _]| ahead),
+                    behind: counts.map(|[_, behind]| behind),
+                    unreachable_since: silent
+                        .and_then(|failure| Some(failure.since.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs())),
+                    failed: its.map(|failure| failure.told(true)).collect(),
+                });
+            }
+            let waits = history.and_then(|history| history.ensure_no_merge().err());
+            let failed = failed.into_iter().map(|failure| failure.told(false));
+            Ok(LayerStatus {
+                name: name.clone(),
+                from: settings.and_then(|layer| layer.from.clone()),
+                problem: layer.and_then(|layer| layer.problem.clone()),
+                failed: failed.chain(waits.map(|waits| format!("{waits:#}"))).collect(),
+                remotes,
+            })
         };
         self.config.order.iter().map(of).collect()
     }
@@ -1637,7 +1673,7 @@ impl Session {
     fn lacks_watcher(&self) -> bool {
         let is_timed = |trigger: &Trigger| matches!(trigger, Trigger::Change | Trigger::Every(_));
         let mut layers = self.config.layers();
-        layers.any(|(_, layer)| layer.pull.iter().chain(&layer.push).any(is_timed)) && !self.project.is_watched()
+        layers.any(|(_, layer)| layer.triggers().any(|(_, _, trigger)| is_timed(trigger))) && !self.project.is_watched()
     }
 
     fn generated_marks(&self, path: &RelPath, generator: &Generator, engine: &mut Option<Engine>) -> Result<Vec<Mark>> {

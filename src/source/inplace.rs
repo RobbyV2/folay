@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 
 use super::history::{AsideTarget, Entries, History, Kind, Origin, Pushed, UpstreamFork};
 use super::{Edits, Source};
-use crate::config::{read_or_empty, write_text};
+use crate::config::{self, RemoteKey, read_or_empty, write_text};
 use crate::files::{Content, EscapingLink};
 use crate::git::{self, Git, Repo};
 use crate::path::RelPath;
@@ -34,10 +34,11 @@ impl Inplace {
         repo: Repo,
         origin: Origin,
         upstream_fork: Option<UpstreamFork>,
+        remotes: BTreeMap<RemoteKey, config::Remote>,
         aside: AsideTarget,
     ) -> Self {
         Self {
-            history: History::new(git, repo, None, Kind::Inplace, upstream_fork, aside),
+            history: History::new(git, repo, None, Kind::Inplace, upstream_fork, remotes, aside),
             origin,
             committed: OnceLock::new(),
             blobs: OnceLock::new(),

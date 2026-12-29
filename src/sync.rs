@@ -8,10 +8,10 @@ use std::time::SystemTime;
 use anyhow::{Result, ensure};
 
 use crate::cli::Cli;
-use crate::config::{Layer, LayerName, Loaded, Places, Trigger};
+use crate::config::{Flow, LayerName, Loaded, Places, RemoteKey, RemoteName, Trigger};
 use crate::git::{Git, IS_ENDING};
 use crate::project::Project;
-use crate::session::{Offer, Session};
+use crate::session::Session;
 use crate::source::{self, Answers, PullMode};
 use crate::watch;
 
@@ -24,19 +24,52 @@ pub enum Due {
     Fired(BTreeSet<Trigger>),
 }
 
-/// The layers of a round, lowest first.
-#[derive(Default, PartialEq, Eq)]
-pub struct Layers {
-    pub pull: Vec<LayerName>,
-    pub push: Vec<LayerName>,
+/// The remotes of its layers that a command or a round is for. One that hangs keeps only its own rounds waiting.
+#[derive(Clone, Default)]
+pub enum Via {
+    #[default]
+    All,
+    /// `None` is also for what is no remote: layers without one, and what a layer is a fork of.
+    One(RemoteKey),
 }
 
-pub fn concerned(loaded: &Loaded, fired: &BTreeSet<Trigger>) -> Layers {
-    let naming = |triggers: fn(&Layer) -> &Vec<Trigger>| {
-        let is_named = |layer| triggers(layer).iter().any(|trigger| fired.contains(trigger));
-        loaded.layers().filter(|(_, layer)| is_named(layer)).map(|(name, _)| name.clone()).collect()
-    };
-    Layers { pull: naming(|layer| &layer.pull), push: naming(|layer| &layer.push) }
+impl Via {
+    pub fn parse(text: Option<&str>) -> Result<Self> {
+        Ok(match text {
+            None => Self::All,
+            Some("") => Self::One(None),
+            Some(name) => Self::One(Some(RemoteName::parse(name)?)),
+        })
+    }
+}
+
+/// The remotes of a layer to go to.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Remotes {
+    pub first: BTreeSet<RemoteKey>,
+    /// Only if no other of the layer can be reached.
+    pub fallback: BTreeSet<RemoteKey>,
+    /// Those that have the same round at the same time, and get what it sends too.
+    pub beside: BTreeSet<RemoteKey>,
+}
+
+pub type Chosen = BTreeMap<LayerName, Remotes>;
+
+/// What of the layers is due when these triggers fired, or by hand if none is given.
+pub fn chosen(loaded: &Loaded, fired: Option<&BTreeSet<Trigger>>, via: &Via, flow: Flow) -> Chosen {
+    let mut chosen = Chosen::new();
+    for (name, layer) in loaded.layers() {
+        let due = layer.remote_keys().filter(|key| layer.when(key, flow).is_due(fired));
+        let (fallback, due): (BTreeSet<_>, BTreeSet<_>) = due.partition(|key| layer.is_fallback(key));
+        let (first, beside): (BTreeSet<_>, BTreeSet<_>) = match via {
+            Via::All => (due, BTreeSet::new()),
+            Via::One(wanted) => due.into_iter().partition(|key| key == wanted),
+        };
+        if !first.is_empty() || matches!(via, Via::All) && !fallback.is_empty() {
+            chosen.insert(name.clone(), Remotes { first, fallback, beside });
+        }
+    }
+    chosen
 }
 
 thread_local! {
@@ -77,17 +110,17 @@ pub fn may_start() -> Result<()> {
 
 /// One round that asks nobody anything: it saves edits, pulls and pushes what is due, and places files. Only the
 /// remotes are asked, and that comes before the project is locked.
-pub fn sync(folder: &Path, set: &[String], due: &Due, since: SystemTime) -> Result<Vec<String>> {
+pub fn sync(folder: &Path, set: &[String], due: &Due, via: &Via, since: SystemTime) -> Result<Vec<String>> {
     may_start()?;
     let git = Arc::new(Git::unattended()?);
     // Broken settings are reported by the session, which can still save edits.
-    let asked = ask(&git, folder, set, due, since).unwrap_or_default();
+    let asked = ask(&git, folder, set, due, via, since).unwrap_or_default();
     let mut session = Session::open_at(git, folder, set, false)?;
     session.asked = asked;
-    round(session, due)
+    round(session, due, via)
 }
 
-fn ask(git: &Arc<Git>, folder: &Path, set: &[String], due: &Due, since: SystemTime) -> Result<Answers> {
+fn ask(git: &Arc<Git>, folder: &Path, set: &[String], due: &Due, via: &Via, since: SystemTime) -> Result<Answers> {
     let fired = match due {
         Due::Everything => None,
         Due::Fired(fired) if !fired.is_empty() => Some(fired),
@@ -95,36 +128,37 @@ fn ask(git: &Arc<Git>, folder: &Path, set: &[String], due: &Due, since: SystemTi
     };
     let project = Project::find(git, folder)?;
     let config = Loaded::new(&Places::of(&project)?, set)?;
-    let layers = match fired {
-        None => config.order.iter().cloned().collect(),
-        Some(fired) => {
-            let layers = concerned(&config, fired);
-            layers.pull.into_iter().chain(layers.push).collect()
-        }
-    };
-    source::ask(git, &project, &config, &layers, since)
+    let [pull, push] = [Flow::Pull, Flow::Push].map(|flow| chosen(&config, fired, via, flow));
+    source::ask(git, &project, &config, &pull, &push, since)
 }
 
 /// Returns what the user should know although nothing failed.
-fn round(mut session: Session, due: &Due) -> Result<Vec<String>> {
+fn round(mut session: Session, due: &Due, via: &Via) -> Result<Vec<String>> {
     match due {
         Due::Everything => {
-            session.pull(&[], PullMode::Auto)?;
-            session.push(&[], None, PullMode::Auto)?;
+            let is_all = matches!(via, Via::All);
+            // A remote can be for one of the two only.
+            let (pull, push) = match [Flow::Pull, Flow::Push].map(|flow| session.select(&[], via, flow)) {
+                [Err(error), Err(_)] => return Err(error),
+                [pull, push] => (pull.unwrap_or_default(), push.unwrap_or_default()),
+            };
+            session.pull(&pull, is_all, PullMode::Auto)?;
+            session.push(&push, is_all, None, PullMode::Auto)?;
             session.settle()?;
         }
         Due::Files => session.settle_layers_only()?,
         Due::Fired(fired) => {
-            let layers = concerned(&session.config, fired);
-            if !layers.pull.is_empty() {
-                session.pull(&layers.pull, PullMode::Auto)?;
+            let [pull, push] = [Flow::Pull, Flow::Push].map(|flow| chosen(&session.config, Some(fired), via, flow));
+            let is_idle = pull.is_empty() && push.is_empty();
+            if !pull.is_empty() {
+                session.pull(&pull, false, PullMode::Auto)?;
             }
-            if !layers.push.is_empty() {
-                session.push(&layers.push, None, PullMode::Auto)?;
+            if !push.is_empty() {
+                session.push(&push, false, None, PullMode::Auto)?;
             }
-            if fired.iter().all(|trigger| *trigger == Trigger::Change) && layers != Layers::default() {
+            if fired.iter().all(|trigger| *trigger == Trigger::Change) && !is_idle {
                 session.settle_changes()?;
-            } else if layers != Layers::default() {
+            } else if !is_idle {
                 session.settle()?;
             } else if fired.iter().any(|trigger| matches!(trigger, Trigger::Git(_))) {
                 // A branch that gave up a tracked path left a gap. Files that the user deleted stay away otherwise.
@@ -134,22 +168,22 @@ fn round(mut session: Session, due: &Due) -> Result<Vec<String>> {
     }
     let troubles = session.troubles();
     ensure!(troubles.is_empty(), "{}", troubles.join("\n"));
-    Ok(session.offers.iter().map(Offer::notice).collect())
+    Ok(session.notices())
 }
 
 /// A round, or what it would do.
-pub fn run(cli: &Cli, folder: &Path, due: &Due, since: SystemTime) -> Result<()> {
+pub fn run(cli: &Cli, folder: &Path, due: &Due, via: &Via, since: SystemTime) -> Result<()> {
     let notices = if cli.dry_run {
-        round(Session::open_at(Arc::new(Git::find()?), folder, &cli.set, true)?, due)
+        round(Session::open_at(Arc::new(Git::find()?), folder, &cli.set, true)?, due, via)
     } else {
-        sync(folder, &cli.set, due, since)
+        sync(folder, &cli.set, due, via, since)
     };
     notices?.iter().for_each(|notice| eprintln!("folay: {notice}"));
     Ok(())
 }
 
 /// `folay sync`. A project that fails does not stop the others.
-pub fn sync_all(cli: &Cli, paths: &[PathBuf], due: &Due) -> Result<()> {
+pub fn sync_all(cli: &Cli, paths: &[PathBuf], due: &Due, via: &Via) -> Result<()> {
     let since = SystemTime::now();
     end_on_signal(|| ())?;
     let git = Git::find()?;
@@ -167,7 +201,7 @@ pub fn sync_all(cli: &Cli, paths: &[PathBuf], due: &Due) -> Result<()> {
         _ => found(watch::find_projects(&git, &cli.folder, paths))?,
     };
     let sync = |root: &Path| {
-        let work = || run(cli, root, due, since);
+        let work = || run(cli, root, due, via, since);
         if roots.len() > 1 { speaking_for(root, work) } else { work() }
     };
     let failed = roots.keys().filter_map(|root| Some((root, sync(root).err()?)));

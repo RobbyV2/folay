@@ -39,14 +39,14 @@ use anyhow::{Result, bail, ensure};
 use clap::Parser;
 
 use cli::{Cli, Command, ConfigArgs, Overlay};
-use config::{LayerName, Loaded, Places};
+use config::{Flow, LayerName, Loaded, Places};
 use env::EnvFormat;
 use git::Git;
 use path::RelPath;
 use project::Project;
 use session::Session;
 use source::PullMode;
-use sync::Due;
+use sync::{Due, Via};
 
 fn main() -> ExitCode {
     match run(&Cli::parse()) {
@@ -70,9 +70,9 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             hide::filter(&git, &Project::find(&git, &cli.folder)?, *side, path)?;
         }
         Command::Hook { event, args } => hooks::hook(cli, *event, args),
-        Command::Sync { paths, on } => {
+        Command::Sync { paths, on, remote } => {
             let due = on.as_ref().map_or(Due::Everything, |on| Due::Fired(on.iter().copied().collect()));
-            sync::sync_all(cli, paths, &due)?;
+            sync::sync_all(cli, paths, &due, &Via::parse(remote.as_deref())?)?;
         }
         Command::Watch { paths, debounce_ms } => watch::watch(cli, paths, *debounce_ms)?,
         Command::Service { action } => service::service(cli, action)?,
@@ -108,8 +108,15 @@ fn work(cli: &Cli, command: &Overlay) -> Result<ExitCode> {
         }
         Overlay::Rm { layer: Some(layer), .. } => session.rm_layer(&LayerName::parse(layer)?)?,
         Overlay::Rm { paths, keep, .. } => session.rm(&relative(&session, cli, paths)?, *keep)?,
-        Overlay::Pull { layers } => session.pull(&names(layers)?, PullMode::Manual)?,
-        Overlay::Push { layers, message } => session.push(&names(layers)?, message.as_deref(), PullMode::Manual)?,
+        Overlay::Pull { layers, remote } => {
+            let chosen = session.select(&names(layers)?, &Via::parse(remote.as_deref())?, Flow::Pull)?;
+            session.pull(&chosen, layers.is_empty() && remote.is_none(), PullMode::Manual)?;
+        }
+        Overlay::Push { layers, message, remote } => {
+            let chosen = session.select(&names(layers)?, &Via::parse(remote.as_deref())?, Flow::Push)?;
+            let is_all = layers.is_empty() && remote.is_none();
+            session.push(&chosen, is_all, message.as_deref(), PullMode::Manual)?;
+        }
         Overlay::Git { layer, args } => {
             let status = session.git(&cli.folder, layer.as_deref(), args)?;
             code = ExitCode::from(status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1));
@@ -150,8 +157,8 @@ fn work(cli: &Cli, command: &Overlay) -> Result<ExitCode> {
         }
     }
     session.settle()?;
-    for offer in &session.offers {
-        eprintln!("{}", offer.notice());
+    for notice in session.notices() {
+        eprintln!("{notice}");
     }
     let troubles = session.troubles();
     ensure!(troubles.is_empty(), "{}", troubles.join("\n"));

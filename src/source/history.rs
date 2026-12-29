@@ -1,19 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{BufRead as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::slice;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use walkdir::WalkDir;
 
-use crate::config::{Conflict, LayerName, read_or_empty, write_text};
+use crate::config::{self, Conflict, LayerName, RemoteKey, RemoteName, When, read_or_empty, write_text};
 use crate::files::{Content, Files, Hash, Hop, is_beginning, resolves_inside_with};
-use crate::git::{self, Git, Repo};
+use crate::git::{self, Git, Repo, Silence};
 use crate::path::{Pattern, RelPath};
+use crate::plan::CONFIG;
 use crate::project;
 
 /// An upstream repository that a fork layer merges on `pull`.
@@ -44,6 +46,8 @@ pub struct AsideTarget {
 pub struct ConflictRules<'a> {
     pub default: Conflict,
     pub per_path: &'a BTreeMap<RelPath, Conflict>,
+    /// Whether an edit of a path goes to this layer, and a version that gives way can wait as one.
+    pub may_hold: &'a dyn Fn(&RelPath) -> bool,
 }
 
 impl ConflictRules<'_> {
@@ -58,17 +62,25 @@ struct Judge<'a> {
     /// Which stage of git has the version of this device. A rebase takes its commits for the other side.
     mine: usize,
     given_up: Vec<(RelPath, Content)>,
+    /// Paths for which no rule takes a side, if one of the versions may go on as an edit.
+    held: Option<BTreeSet<RelPath>>,
 }
 
-/// Whom a commit comes from: the layer's own remote, or the one it is a fork of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Whom a commit comes from: a remote of the layer's own, or the one it is a fork of.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Remote {
-    Own,
+    Own(RemoteKey),
     Upstream,
 }
 
 impl Remote {
-    pub const ALL: [Self; 2] = [Self::Own, Self::Upstream];
+    /// What to call it, where a layer has more than one.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Own(key) => key.as_ref().map(RemoteName::as_str),
+            Self::Upstream => Some("its upstream"),
+        }
+    }
 }
 
 /// Puts edits into an index, those of some paths or all.
@@ -84,6 +96,8 @@ pub struct History {
     pub dir: Option<RelPath>,
     pub kind: Kind,
     pub upstream_fork: Option<UpstreamFork>,
+    /// What the settings say about its remotes, with the templates filled in.
+    pub remotes: BTreeMap<RemoteKey, config::Remote>,
     pub trailers: OnceLock<BTreeMap<(RelPath, LayerName), String>>,
     pub aside: AsideTarget,
     facts: OnceLock<Facts>,
@@ -97,6 +111,8 @@ struct Facts {
     common_dir: PathBuf,
     /// The branch `HEAD` is on.
     branch: Option<String>,
+    /// The remotes that this branch goes with. The first one is the one of `from`, if that has any.
+    remotes: Vec<Own>,
     config: BTreeMap<String, String>,
 }
 
@@ -161,10 +177,13 @@ impl std::fmt::Display for Waits {
 
 impl std::error::Error for Waits {}
 
+/// The version of a path that did not get into a merge of two remotes, and the one that both come from.
+pub type Held = (RelPath, Option<Content>, Content);
+
 /// How a commit of others can come in.
 pub enum Way {
-    /// By moving the branch on.
-    Ahead(Step),
+    /// By moving the branch on. What is held goes on as an edit.
+    Ahead(Step, Vec<Held>),
     /// By a merge or rebase of git in the files, where nothing else may be changed.
     InFiles(Unsettled),
     /// Not without a decision about these paths of the repository.
@@ -179,7 +198,23 @@ pub enum Pushed {
     Sent,
     /// Committed, and there is no remote to send it to.
     Kept,
-    /// The remote or the branch here has newer commits. What was to be sent are edits again.
+    /// The remote or the branch here has newer commits. What reached no remote are edits again.
+    Refused,
+}
+
+/// What remotes answered.
+pub type Answered<T = ()> = Vec<(Remote, Result<T>)>;
+
+/// How many commits a remote has that are missing here, and how many it lacks. Nothing if it has none.
+pub type Distance<'a> = (&'a Own, Option<[usize; 2]>);
+
+/// What a remote is to get, as far as its commits are known.
+enum Parcel {
+    /// It lacks nothing that may be sent.
+    Nothing,
+    /// A commit that goes on from the last one that it is known to have. If it has another by then, it must not take this.
+    Commit { commit: String, onto: Option<String> },
+    /// It has commits that are missing here.
     Refused,
 }
 
@@ -224,6 +259,9 @@ pub struct Origin {
     pub at: Option<String>,
 }
 
+/// How long a round waits for the others that asked at the same time.
+const PATIENCE: Duration = Duration::from_secs(5);
+
 impl Origin {
     /// Whether `data` holds the repository that `wanted` describes. One that was made for something else is removed,
     /// unless it has work that is nowhere else.
@@ -234,7 +272,7 @@ impl Origin {
         let (git_dir, kind) =
             if data.join(".git").exists() { (None, Kind::Own) } else { (Some(data.to_owned()), Kind::Inplace) };
         let repo = Repo { work_tree: data.to_owned(), git_dir, ..wanted.repo.clone() };
-        let there = History::new(wanted.git.clone(), repo, None, kind, None, wanted.aside.clone());
+        let there = History::new(wanted.git.clone(), repo, None, kind, None, BTreeMap::new(), wanted.aside.clone());
         let is = |key: &str, value: &str| Ok::<_, anyhow::Error>(there.config(key)? == Some(value));
         let at = self.at.as_deref().unwrap_or_default();
         if kind == wanted.kind && is("folay.address", &self.address)? && is("folay.at", at)? {
@@ -250,19 +288,77 @@ impl Origin {
         Ok(false)
     }
 
-    /// Makes the repository that `wanted` describes. That happens beside its place, so that it is there completely or
-    /// not at all.
-    pub fn clone_to(&self, to: &Path, wanted: &History, fill: impl FnOnce(&History) -> Result<()>) -> Result<()> {
-        eprintln!("Cloning {}", self.address);
+    /// Files are left out only if every remote is one that can do without them.
+    fn can_be_partial(&self, wanted: &History) -> bool {
+        let others = wanted.remotes.values().filter_map(|remote| remote.from.as_deref());
+        std::iter::once(self.address.as_str()).chain(others).all(is_gits_own)
+    }
+
+    /// Makes the repository that `wanted` describes, from the first of its remotes that can be reached.
+    pub fn clone_to(&self, to: &Path, wanted: &History, fill: impl Fn(&History) -> Result<()>) -> Result<()> {
+        let mut others: Vec<_> = wanted
+            .remotes
+            .iter()
+            .filter_map(|(key, remote)| Some((key.as_ref()?.as_str(), remote.from.as_deref()?, remote)))
+            .filter(|(name, address, remote)| {
+                remote.pull != Some(When::Never) && *address != self.address && *name != ORIGIN
+            })
+            .collect();
+        others.sort_by_key(|(.., remote)| remote.fallback);
+        let first = (ORIGIN, self.address.as_str(), None);
+        let others = others.into_iter().map(|(name, address, remote)| (name, address, remote.r#ref.as_deref()));
+        let mut sources: Vec<_> = std::iter::once(first).chain(others).collect();
+        // Somebody who is there is asked for a login once it is clear that no other remote does without one.
+        let quiet = (sources.len() > 1 && !wanted.git.unattended).then(|| wanted.git.without_questions());
+        let (mut failed, mut silent) = (Vec::new(), Vec::new());
+        for git in quiet.iter().chain([&wanted.git]) {
+            failed.clear();
+            for source @ (_, address, branch) in std::mem::take(&mut sources) {
+                // Its name for the branch says nothing about the one that `from` has.
+                let made = if branch.is_some() && self.at.is_none() {
+                    Err(anyhow::anyhow!("a first clone from there takes a `ref` for the layer as well"))
+                } else {
+                    self.clone_from(source, to, wanted, git, &fill)
+                };
+                let Err(error) = made else {
+                    silent.append(&mut failed);
+                    if !silent.is_empty() {
+                        eprintln!("{}", silent.join("\n"));
+                    }
+                    return Ok(());
+                };
+                let text = format!("{address}: {error:#}");
+                if error.is::<Silence>() {
+                    silent.push(text);
+                } else {
+                    failed.push(text);
+                    sources.push(source);
+                }
+            }
+        }
+        silent.append(&mut failed);
+        bail!(silent.join("\n"))
+    }
+
+    /// That happens beside its place, so that it is there completely or not at all.
+    fn clone_from(
+        &self,
+        source: Source<'_>,
+        to: &Path,
+        wanted: &History,
+        git: &Arc<Git>,
+        fill: impl Fn(&History) -> Result<()>,
+    ) -> Result<()> {
+        eprintln!("Cloning {}", source.1);
         let part = to.with_extension("part");
         if part.exists() {
             fs::remove_dir_all(&part)?;
         }
         fs::create_dir_all(&part)?;
         let repo = Repo { work_tree: part.clone(), git_dir: None, ..wanted.repo.clone() };
-        let history =
-            History::new(wanted.git.clone(), repo, wanted.dir.clone(), wanted.kind, None, wanted.aside.clone());
-        history.follow(self)?;
+        let (dir, remotes) = (wanted.dir.clone(), wanted.remotes.clone());
+        let history = History::new(git.clone(), repo, dir, wanted.kind, None, remotes, wanted.aside.clone());
+        history.follow(self, source, self.can_be_partial(wanted))?;
         fill(&history)?;
         let made = if wanted.kind == Kind::Inplace { &part.join(".git") } else { &part };
         fs::rename(made, to).with_context(|| format!("cannot create {}", to.display()))?;
@@ -270,12 +366,35 @@ impl Origin {
     }
 }
 
-/// The remote branch the current branch goes with.
-struct Upstream {
-    /// A name from git's config, or an address.
+/// Git packs a repository anew after some commands, and removes the packs it had listed. Another fetch can bring one of
+/// them once more in the meantime, since a pack is named by what is in it, and its commits are lost with it. This keeps
+/// git from that, and [`History::pack`] does the work instead while nobody fetches.
+fn without_packing(repo: &Repo) -> Repo {
+    let mut repo = repo.clone();
+    repo.config
+        .extend([("maintenance.auto", "false"), ("gc.auto", "0")].map(|(key, no)| (key.to_owned(), no.to_owned())));
+    repo
+}
+
+/// The merges of remotes that were made here. They hold nothing that the remotes do not have, unlike any other commit.
+const MET: &str = "refs/folay/met";
+
+/// What git calls the remote of `from` in a clone of folay.
+const ORIGIN: &str = "origin";
+
+/// What to clone from: a name for the remote, its address, and the branch there if it is not the one of the layer.
+type Source<'a> = (&'a str, &'a str, Option<&'a str>);
+
+/// A branch of a remote that the layer goes with.
+#[derive(Clone)]
+pub struct Own {
+    pub key: RemoteKey,
+    /// A name for git, or an address.
     remote: String,
     branch: String,
     url: Option<String>,
+    /// The address from the settings, if git's config has none for the name.
+    given: Option<String>,
 }
 
 /// Projects that share a checkout can share an answer about the same branch, including a failure.
@@ -286,10 +405,32 @@ struct Answer {
     result: Result<(), String>,
 }
 
-impl Upstream {
+impl Own {
+    fn named(name: &str, url: Option<String>, given: Option<String>, branch: String) -> Self {
+        Self { key: None, remote: name.to_owned(), branch, url, given }
+    }
+
+    /// What tells it from others, whatever it is called.
+    fn place(&self) -> (&str, &str) {
+        (self.address(), &self.branch)
+    }
+
+    pub fn address(&self) -> &str {
+        self.url.as_ref().or(self.given.as_ref()).unwrap_or(&self.remote)
+    }
+
+    /// What to call it.
+    pub fn name(&self) -> &str {
+        self.key.as_ref().map_or(&self.remote, RemoteName::as_str)
+    }
+
+    pub fn is_called(&self, wanted: &RemoteKey) -> bool {
+        self.key == *wanted || self.key.is_none() && wanted.as_ref().is_some_and(|name| name.as_str() == self.remote)
+    }
+
     /// Names and branch names can be reused when the address changes.
     fn key(&self) -> blake3::Hash {
-        let address = self.url.as_deref().unwrap_or_default();
+        let address = self.url.as_ref().or(self.given.as_ref()).map_or("", String::as_str);
         blake3::hash(format!("{}\0{address}\0{}", self.remote, self.branch).as_bytes())
     }
 
@@ -315,6 +456,7 @@ impl History {
         dir: Option<RelPath>,
         kind: Kind,
         upstream_fork: Option<UpstreamFork>,
+        remotes: BTreeMap<RemoteKey, config::Remote>,
         aside: AsideTarget,
     ) -> Self {
         Self {
@@ -323,6 +465,7 @@ impl History {
             dir,
             kind,
             upstream_fork,
+            remotes,
             trailers: OnceLock::new(),
             aside,
             facts: OnceLock::new(),
@@ -356,7 +499,95 @@ impl History {
         let config = config.map(|(key, value)| (key.to_owned(), value.to_owned())).collect();
         let branch = self.ask(&["symbolic-ref", "-q", "HEAD"])?;
         let branch = branch.and_then(|name| Some(name.strip_prefix("refs/heads/")?.to_owned()));
-        Ok(self.facts.get_or_init(|| Facts { git_dir, common_dir, branch, config }))
+        let remotes = branch.as_ref().map_or_else(Vec::new, |branch| self.own_remotes(branch, &config));
+        Ok(self.facts.get_or_init(|| Facts { git_dir, common_dir, branch, remotes, config }))
+    }
+
+    /// A commit that is checked out without a branch goes with none.
+    fn own_remotes(&self, branch: &str, config: &BTreeMap<String, String>) -> Vec<Own> {
+        let get = |key: &str| config.get(&format!("branch.{branch}.{key}"));
+        let url = |name: &str| config.get(&format!("remote.{name}.url")).cloned();
+        let first = if let (Some(remote), Some(merge)) = (get("remote"), get("merge")) {
+            Some(Own::named(remote, url(remote), None, merge.trim_start_matches("refs/heads/").to_owned()))
+        } else {
+            // A repository made by hand can have a remote and no tracking branch. A push gives the branch the same name.
+            let remotes = config.keys().filter_map(|key| key.strip_prefix("remote.")?.strip_suffix(".url"));
+            // If the settings name some, another one is not meant.
+            let is_named = self.remotes.keys().any(Option::is_some);
+            let remote = remotes.min_by_key(|name| *name != ORIGIN).filter(|name| *name == ORIGIN || !is_named);
+            remote.map(|remote| Own::named(remote, url(remote), None, branch.to_owned()))
+        };
+        let branch = first.as_ref().map_or(branch, |first| &first.branch).to_owned();
+        let mut all: Vec<_> = first.into_iter().collect();
+        for (key, remote) in &self.remotes {
+            let Some(name) = key else { continue };
+            let branch = remote.r#ref.clone().unwrap_or_else(|| branch.clone());
+            let mut own = match (remote.from.clone(), url(name.as_str())) {
+                (Some(given), Some(url)) if given != url => Own::named(&given, None, None, branch),
+                (_, url @ Some(_)) => Own::named(name.as_str(), url, None, branch),
+                (given, None) => Own::named(name.as_str(), None, given, branch),
+            };
+            own.key.clone_from(key);
+            match all.iter_mut().find(|known| known.place() == own.place()) {
+                // The settings of a remote are found by its name in them.
+                Some(known) => drop(known.key.get_or_insert_with(|| name.clone())),
+                None => all.push(own),
+            }
+        }
+        all
+    }
+
+    /// The remotes of the layer's own, the one of `from` first.
+    pub fn own(&self) -> Result<&[Own]> {
+        Ok(&self.facts()?.remotes)
+    }
+
+    /// The remotes that git has for a branch that follows none, if the settings name others.
+    pub fn unused(&self) -> Result<Vec<&str>> {
+        let Facts { branch: Some(branch), remotes, config, .. } = self.facts()? else { return Ok(Vec::new()) };
+        let is_clear = [format!("branch.{branch}.remote"), format!("remote.{ORIGIN}.url")];
+        if is_clear.iter().any(|key| config.contains_key(key)) || self.remotes.keys().all(Option::is_none) {
+            return Ok(Vec::new());
+        }
+        let known = config.keys().filter_map(|key| key.strip_prefix("remote.")?.strip_suffix(".url"));
+        Ok(known.filter(|name| !remotes.iter().any(|own| own.remote == *name)).collect())
+    }
+
+    fn own_called(&self, key: &RemoteKey) -> Result<Option<&Own>> {
+        Ok(self.own()?.iter().find(|own| own.key == *key))
+    }
+
+    /// Whether what somebody else sent to a remote may come from there.
+    fn is_readable(&self, own: &Own) -> bool {
+        self.remotes.get(&own.key).is_none_or(|remote| remote.pull != Some(When::Never))
+    }
+
+    /// The commits of remotes that may go on to the others. One that is only written to has those that were sent there from
+    /// here, which can be nowhere else. A history of its own goes nowhere.
+    fn offered(&self) -> Result<BTreeSet<String>> {
+        let (start, mut root, mut offered) = (self.start()?, self.start()?, BTreeSet::new());
+        for own in self.own()? {
+            let loaded = self.commit_of(&own.loaded())?;
+            let Some(there) = loaded.map_or_else(|| self.known(own), |loaded| Ok(Some(loaded)))? else { continue };
+            let root = root.get_or_insert_with(|| there.clone());
+            let is_open = self.is_readable(own)
+                || match &start {
+                    Some(start) => self.is_ancestor(&there, start)?,
+                    None => false,
+                };
+            if is_open && self.ask(&["merge-base", root, &there])?.is_some() {
+                offered.insert(there);
+            }
+        }
+        Ok(offered)
+    }
+
+    /// The repository with what git has to be told about these remotes.
+    pub fn reaching(&self, own: &[Own]) -> Repo {
+        let mut repo = self.repo.clone();
+        let given = |own: &Own| Some((format!("remote.{}.url", own.remote), own.given.clone()?));
+        repo.config.extend(own.iter().filter_map(given));
+        repo
     }
 
     /// A setting, by its key as git lists it: in lowercase, except for a name in the middle.
@@ -391,7 +622,7 @@ impl History {
         let facts = self.facts()?;
         let tree = facts.git_dir.strip_prefix(&facts.common_dir).unwrap_or(&facts.git_dir);
         let branch = facts.branch.as_ref().map_or_else(|| "HEAD".to_owned(), |name| format!("refs/heads/{name}"));
-        let remote = self.upstream()?.map_or_else(String::new, |remote| remote.key().to_string());
+        let remote = facts.remotes.first().map_or_else(String::new, |remote| remote.key().to_string());
         let tree = blake3::hash(tree.as_os_str().as_encoded_bytes());
         let worktree = format!("refs/folay/recovery/{:.24}", tree.to_hex().as_str());
         let id = blake3::hash(format!("{branch}\0{remote}").as_bytes());
@@ -537,7 +768,8 @@ impl History {
         let (offline, value) = self.git.offline();
         let mut repo = self.repo.clone();
         repo.env.insert(offline.to_owned(), value.to_owned());
-        let here = Self::new(self.git.clone(), repo, self.dir.clone(), self.kind, None, self.aside.clone());
+        let remotes = BTreeMap::new();
+        let here = Self::new(self.git.clone(), repo, self.dir.clone(), self.kind, None, remotes, self.aside.clone());
         let mut seen = BTreeSet::new();
         let wanted = BTreeSet::from([path.clone()]);
         for tree in std::str::from_utf8(&printed)?.lines() {
@@ -644,7 +876,7 @@ impl History {
     }
 
     fn default_branch(&self, remote: &str) -> Result<Option<String>> {
-        let default = git::text(&self.network(&["ls-remote", "--symref", remote, "HEAD"])?)?;
+        let default = git::text(&self.network(&self.repo, &["ls-remote", "--symref", remote, "HEAD"])?)?;
         Ok(default
             .lines()
             .find_map(|line| line.strip_prefix("ref: refs/heads/")?.strip_suffix("\tHEAD"))
@@ -656,29 +888,42 @@ impl History {
         self.ask(&["rev-parse", "-q", "--verify", &format!("{revision}^{{commit}}")])
     }
 
-    /// Clones `origin` into the working folder and checks nothing out. A branch that does not exist yet comes into being
-    /// with the first push.
-    fn follow(&self, origin: &Origin) -> Result<()> {
+    /// Clones `origin` into the working folder, from there or from another remote with the same history, and checks nothing
+    /// out. A branch that does not exist yet comes into being with the first push.
+    fn follow(&self, origin: &Origin, (name, source, branch): Source<'_>, can_be_partial: bool) -> Result<()> {
         let address = format!("folay.address={}", origin.address);
         let at = format!("folay.at={}", origin.at.as_deref().unwrap_or_default());
+        let named = format!("--origin={name}");
         // The branch of an empty remote that does not name one.
         let mut args = vec!["-c", "init.defaultBranch=main", "clone", "--progress"];
-        args.extend(["--no-checkout", "--no-local", "--origin=origin", "-c", &address, "-c", &at]);
+        args.extend(["--no-checkout", "--no-local", &named, "-c", &address, "-c", &at]);
         args.extend(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]);
         // Only use partial clone when `dir` narrows the checkout; otherwise a full fetch avoids N lazy blob fetches.
-        if self.dir.is_some() && is_gits_own(&origin.address) {
+        if self.dir.is_some() && can_be_partial {
             // Files left out are fetched later, which takes protocol 2. Git 2.27 has another default.
             args.extend(["--filter=blob:none", "-c", "protocol.version=2"]);
         }
-        args.extend(["--", &origin.address, "."]);
-        self.network(&args)?;
-        let branch = match &origin.at {
-            Some(at) => at,
+        args.extend(["--", source, "."]);
+        self.network(&without_packing(&self.repo), &args)?;
+        if name != ORIGIN {
+            self.run(&["config", "remote.origin.url", &origin.address])?;
+            self.run(&["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"])?;
+            if self.dir.is_some() && can_be_partial {
+                // It can supply what was left out as well as the one that was there today.
+                self.run(&["config", "remote.origin.promisor", "true"])?;
+                self.run(&["config", "remote.origin.partialclonefilter", "blob:none"])?;
+            }
+        }
+        let made = self.ask(&["symbolic-ref", "-q", "--short", "HEAD"])?;
+        let here = match (&origin.at, &made) {
+            (Some(at), _) => at,
             // It does not know the setting either.
-            None if self.git.version < (2, 28) && !self.is_born()? => "main",
-            None => return Ok(()),
+            (None, _) if self.git.version < (2, 28) && !self.is_born()? => "main",
+            (None, Some(made)) if name != ORIGIN => made,
+            (None, _) => return Ok(()),
         };
-        let remote = self.commit_of(&format!("refs/remotes/origin/{branch}"))?;
+        let remote = self.commit_of(&format!("refs/remotes/{name}/{}", branch.unwrap_or(here)))?;
+        let branch = here;
         if remote.is_none()
             && let Some(commit) = self.commit_of(branch)?
         {
@@ -686,7 +931,7 @@ impl History {
             return Ok(());
         }
         self.run(&["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])?;
-        self.run(&["config", &format!("branch.{branch}.remote"), "origin"])?;
+        self.run(&["config", &format!("branch.{branch}.remote"), ORIGIN])?;
         self.run(&["config", &format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")])?;
         if let Some(commit) = remote {
             self.run(&["update-ref", "HEAD", &commit])?;
@@ -719,19 +964,16 @@ impl History {
         Ok(true)
     }
 
-    fn upstream(&self) -> Result<Option<Upstream>> {
-        let facts = self.facts()?;
-        let Some(branch) = &facts.branch else { return Ok(None) };
-        let get = |key: &str| facts.config.get(&format!("branch.{branch}.{key}"));
-        let url = |name: &str| facts.config.get(&format!("remote.{name}.url")).cloned();
-        if let (Some(remote), Some(merge)) = (get("remote"), get("merge")) {
-            let branch = merge.trim_start_matches("refs/heads/").to_owned();
-            return Ok(Some(Upstream { remote: remote.clone(), branch, url: url(remote) }));
-        }
-        // A repository made by hand can have a remote and no tracking branch. A push gives the branch the same name.
-        let remotes = facts.config.keys().filter_map(|key| key.strip_prefix("remote.")?.strip_suffix(".url"));
-        let remote = remotes.min_by_key(|name| *name != "origin");
-        Ok(remote.map(|remote| Upstream { remote: remote.to_owned(), branch: branch.clone(), url: url(remote) }))
+    /// The last commit that a remote is known to have had.
+    fn known(&self, own: &Own) -> Result<Option<String>> {
+        Ok(match self.commit_of(&own.tracking())? {
+            Some(commit) => Some(commit),
+            None => self.commit_of(&own.loaded())?,
+        })
+    }
+
+    fn all_known(&self) -> Result<Vec<String>> {
+        self.own()?.iter().filter_map(|own| self.known(own).transpose()).collect()
     }
 
     /// The argument that limits a git command to the layer.
@@ -861,30 +1103,37 @@ impl History {
         Ok(self.changed()?.into_iter().map(|(path, ..)| path).collect())
     }
 
-    /// Paths whose latest version the remote does not have.
+    /// Paths whose latest version no remote has.
     pub fn waiting(&self) -> Result<BTreeSet<RelPath>> {
         let mut paths = self.uncommitted()?;
-        if let Some(upstream) = self.upstream()?
-            && self.is_born()?
-        {
-            let tracking = upstream.tracking();
-            paths.append(&mut if self.commit_of(&tracking)?.is_some() {
-                self.paths(&["diff", "--name-only", "--no-renames", "-z", &format!("{tracking}...HEAD")])
-                    .or_else(|_| self.paths(&["ls-tree", "-r", "--name-only", "-z", "HEAD"]))?
-            } else {
-                self.paths(&["ls-tree", "-r", "--name-only", "-z", "HEAD"])?
-            });
+        let mut unsent: Option<BTreeSet<_>> = None;
+        if self.is_born()? {
+            for own in self.own()? {
+                let changed = match self.commit_of(&own.tracking())? {
+                    Some(known) => {
+                        self.paths(&["diff", "--name-only", "--no-renames", "-z", &format!("{known}...HEAD")]).ok()
+                    }
+                    None => None,
+                };
+                let changed = match changed {
+                    Some(changed) => changed,
+                    None => self.paths(&["ls-tree", "-r", "--name-only", "-z", "HEAD"])?,
+                };
+                unsent = Some(unsent.map_or_else(|| changed.clone(), |unsent| &unsent & &changed));
+            }
         }
+        paths.extend(unsent.into_iter().flatten());
         Ok(paths)
     }
 
-    /// Paths the remote has, or the last commit if there is no remote.
+    /// Paths a remote has, or the last commit if there is no remote.
     pub fn published(&self) -> Result<BTreeSet<RelPath>> {
-        let commit = self.upstream()?.map_or("HEAD".to_owned(), |upstream| upstream.tracking());
-        match self.commit_of(&commit)? {
-            Some(commit) => self.paths(&["ls-tree", "-r", "--name-only", "-z", &commit]),
-            None => Ok(BTreeSet::new()),
-        }
+        let commits: Vec<_> = match self.own()? {
+            [] => self.head_commit()?.into_iter().collect(),
+            own => own.iter().filter_map(|own| self.commit_of(&own.tracking()).transpose()).collect::<Result<_>>()?,
+        };
+        let paths = commits.iter().map(|commit| self.paths(&["ls-tree", "-r", "--name-only", "-z", commit]));
+        Ok(paths.collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
     }
 
     /// Whether there are edits, stashes or commits, on any branch or detached HEAD, that no remote has.
@@ -893,18 +1142,18 @@ impl History {
         let pinned = head.is_some()
             && self.facts()?.branch.is_none()
             && self.config("folay.at")?.is_some_and(|at| !at.is_empty() && self.commit_of(at).ok().flatten() == head);
-        let commits: &[&str] = if head.is_some() && !pinned {
-            &["rev-list", "-n", "1", "--branches", "HEAD", "--not", "--remotes"]
-        } else {
-            &["rev-list", "-n", "1", "--branches", "--not", "--remotes"]
-        };
+        // Git has no name for a remote that only the settings know.
+        let known = ["--not", "--remotes", "--glob=refs/folay/remote/*"];
+        let mut commits = vec!["rev-list", "-n", "1", "--branches"];
+        commits.extend((head.is_some() && !pinned).then_some("HEAD"));
+        commits.extend(known);
         // Removing an owned checkout also removes paths outside the active subfolder.
         let dirty = if self.kind == Kind::Own {
             !self.run(&["status", "--porcelain", "-z", "--ignored"])?.is_empty()
         } else {
             !self.uncommitted()?.is_empty()
         };
-        Ok(dirty || self.stash()?.is_some() || !self.run(commits)?.is_empty())
+        Ok(dirty || self.stash()?.is_some() || !self.run(&commits)?.is_empty())
     }
 
     /// The latest stash.
@@ -974,11 +1223,17 @@ impl History {
         if clashes.is_empty() {
             return Ok(());
         }
-        let then = if self.in_rebase()? { ", and then: folay git rebase --continue" } else { "" };
         let paths = clashes.iter().map(from_the_root).collect::<Vec<_>>().join(" ");
+        let layer = &self.aside.layer;
+        let then = if self.in_rebase()? {
+            format!(", and then: folay git -l {layer} rebase --continue")
+        } else {
+            String::new()
+        };
         let text = format!(
-            "{} changed on both sides. Edit what git left there, then mark it with: folay git add {paths}{then}",
-            listed(&clashes)
+            "{} changed on both sides. Edit what git left in {}, then mark it with: folay git -l {layer} add {paths}{then}",
+            listed(&clashes),
+            self.repo.work_tree.display()
         );
         Err(Waits(text).into())
     }
@@ -1076,8 +1331,8 @@ impl History {
         Ok(())
     }
 
-    /// The layer's paths that a pull would change.
-    pub fn incoming(&self) -> Result<BTreeSet<RelPath>> {
+    /// The layer's paths that a pull from these remotes would change, and what went wrong with others.
+    pub fn incoming(&self, from: &[Remote]) -> Result<(BTreeSet<RelPath>, Answered)> {
         // Fetch into disposable Git data. The original working directory keeps relative remote URLs
         // meaningful, and alternates let Git negotiate from the local HEAD without copying its history.
         let temp = tempfile::tempdir()?;
@@ -1101,7 +1356,7 @@ impl History {
         if let Some(branch) = &self.facts()?.branch {
             self.git.run(&repo, &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])?;
         }
-        let refs = self.upstream()?.map(|remote| [remote.tracking(), remote.loaded()]).into_iter().flatten();
+        let refs = self.own()?.iter().flat_map(|own| [own.tracking(), own.loaded()]);
         for name in refs.chain(["HEAD".to_owned()]) {
             if let Some(commit) = self.commit_of(&name)? {
                 self.git.run(&repo, &["update-ref", &name, &commit])?;
@@ -1113,69 +1368,162 @@ impl History {
             self.dir.clone(),
             self.kind,
             self.upstream_fork.clone(),
+            self.remotes.clone(),
             self.aside.clone(),
         );
-        let mut paths = BTreeSet::new();
-        for from in Remote::ALL {
-            preview.fetch(from)?;
-            if let Some(commit) = preview.arrived(from)? {
+        let (mut paths, answers) = (BTreeSet::new(), preview.fetch_all(from));
+        for (from, answer) in &answers {
+            if answer.is_ok()
+                && let Some(commit) = preview.arrived(from)?
+            {
                 paths.append(&mut preview.changes(&commit, from)?);
             }
         }
-        Ok(paths)
+        Ok((paths, answers))
+    }
+
+    /// Does the same with several remotes at once, so that none waits for another. Nobody can answer several questions at
+    /// once, and a remote that turned down an attempt without them is tried once more by itself.
+    fn with_each<T: Send>(
+        &self,
+        remotes: Vec<Remote>,
+        work: impl Fn(&Self, &Remote) -> Result<T> + Sync,
+    ) -> Answered<T> {
+        if self.own().is_ok_and(|own| own.len() < 2) {
+            let one = remotes.into_iter().map(|remote| (work(self, &remote), remote));
+            return one.map(|(result, remote)| (remote, result)).collect();
+        }
+        let (dir, fork, own) = (self.dir.clone(), self.upstream_fork.clone(), self.remotes.clone());
+        let git = self.git.without_questions();
+        let quiet = Self::new(git, self.repo.clone(), dir, self.kind, fork, own, self.aside.clone());
+        let mut results: Vec<_> = std::thread::scope(|scope| {
+            let (quiet, work) = (&quiet, &work);
+            let started: Vec<_> = remotes.iter().map(|remote| scope.spawn(move || work(quiet, remote))).collect();
+            started.into_iter().map(project::joined).collect()
+        });
+        for (remote, result) in remotes.iter().zip(&mut results) {
+            if !self.git.unattended && result.as_ref().is_err_and(|error| !error.is::<Silence>()) {
+                *result = work(self, remote);
+            }
+        }
+        remotes.into_iter().zip(results).collect()
+    }
+
+    pub fn fetch_all(&self, from: &[Remote]) -> Answered {
+        self.with_each(from.to_vec(), Self::fetch)
     }
 
     /// Asks a remote. Bringing in what it has takes no network afterwards.
-    pub fn fetch(&self, from: Remote) -> Result<()> {
-        if from == Remote::Upstream {
-            let Some(fork) = &self.upstream_fork else { return Ok(()) };
-            let refs = fork.refs();
-            let branches = format!("+refs/heads/*:{refs}/heads/*");
-            let tags = format!("+refs/tags/*:{refs}/tags/*");
-            self.download(&["--prune", "--", &fork.address, &branches, &tags])?;
-            if fork.at.is_none()
-                && let Some(branch) = self.default_branch(&fork.address)?
+    pub fn fetch(&self, from: &Remote) -> Result<()> {
+        let fetching = project::lock_file(&self.facts()?.common_dir.join("folay.fetching"))?;
+        if self.git.can_fetch_at_once() {
+            fetching.lock_shared()?;
+        } else {
+            // They take turns, and one of several that hangs does it before its turn.
+            if let Remote::Own(key) = from
+                && self.own()?.len() > 1
+                && let Some(own) = self.own_called(key)?
             {
-                self.run(&["symbolic-ref", &format!("{refs}/HEAD"), &format!("{refs}/heads/{branch}")])?;
+                self.network(&self.reaching(slice::from_ref(own)), &["ls-remote", "--", &own.remote, "HEAD"])?;
             }
-            return Ok(());
+            fetching.lock()?;
         }
-        let Some(upstream) = self.upstream()? else { return Ok(()) };
-        let (tracking, branch) = (upstream.tracking(), format!("refs/heads/{}", upstream.branch));
-        // A branch can be missing before the first push. One that was there and is gone is an error.
-        if self.commit_of(&tracking)?.is_none()
-            && self.commit_of(&upstream.loaded())?.is_none()
-            && self.network(&["ls-remote", "--", &upstream.remote, &branch])?.is_empty()
-        {
-            return Ok(());
+        self.fetch_from(from)?;
+        fetching.unlock()?;
+        // Whoever fetches at the moment does it afterwards.
+        if fetching.try_lock().is_ok() { self.pack() } else { Ok(()) }
+    }
+
+    /// What git does by itself after a fetch, if the user lets it.
+    fn pack(&self) -> Result<()> {
+        if self.config("maintenance.auto")? != Some("false") {
+            let stay = ["-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false"];
+            let pack = if self.git.version < (2, 30) { &["gc"][..] } else { &["maintenance", "run"] };
+            // It is for speed only, and git goes on without it too.
+            self.git.try_run(&self.repo, &[&stay, pack, &["--auto", "--quiet"]].concat())?;
         }
-        // Folders are always wanted, also where the user's clone leaves them out.
-        let partial = self.promisor()?.filter(|name| *name == upstream.remote).map(|_| "--filter=blob:none");
-        let what = ["--", &upstream.remote, &format!("+{branch}:{tracking}")];
-        self.download(&[partial.as_slice(), &what].concat())?;
-        let commit = self.commit_of(&tracking)?.context("the remote did not supply the requested branch")?;
-        self.load_missing(&commit)?;
-        self.run(&["update-ref", &upstream.loaded(), &commit])?;
         Ok(())
     }
 
-    fn download(&self, what: &[&str]) -> Result<()> {
+    fn fetch_from(&self, from: &Remote) -> Result<()> {
+        let own = match (from, &self.upstream_fork) {
+            (Remote::Own(key), _) => self.own_called(key)?,
+            (Remote::Upstream, Some(fork)) => return self.fetch_fork(fork),
+            (Remote::Upstream, None) => None,
+        };
+        let Some(own) = own else { return Ok(()) };
+        let (tracking, branch, repo) =
+            (own.tracking(), format!("refs/heads/{}", own.branch), self.reaching(slice::from_ref(own)));
+        // A branch can be missing before the first push. One that was there and is gone is an error.
+        if self.known(own)?.is_none() && self.network(&repo, &["ls-remote", "--", &own.remote, &branch])?.is_empty() {
+            return Ok(());
+        }
+        // Folders are always wanted, also where the user's clone leaves them out. Where remotes meet, so is every new file.
+        let filter = if self.own()?.len() == 1 { "--filter=blob:none" } else { "--no-filter" };
+        let partial = self.promisor()?.filter(|name| *name == own.remote).map(|_| filter);
+        let what = ["--", &own.remote, &format!("+{branch}:{tracking}")];
+        self.download(&repo, &[partial.as_slice(), &what].concat())?;
+        let commit = self.commit_of(&tracking)?.context("the remote did not supply the requested branch")?;
+        self.load_missing(&commit)?;
+        for other in self.all_known()? {
+            self.load_for_merge(&repo, &own.remote, &commit, &other)?;
+        }
+        if self.kind != Kind::Checkout
+            && self
+                .promisors()?
+                .into_iter()
+                .find(|name| self.own().is_ok_and(|own| own.iter().any(|own| own.remote == *name)))
+                == Some(&own.remote)
+            && !self.own()?.iter().all(|own| is_gits_own(own.address()))
+        {
+            self.complete(&repo, &own.remote)?;
+        }
+        self.run(&["update-ref", &own.loaded(), &commit])?;
+        Ok(())
+    }
+
+    /// Loads all that a partial clone left out, once it has a remote that cannot do with less.
+    fn complete(&self, repo: &Repo, remote: &str) -> Result<()> {
+        self.load(repo, remote, &["--all".to_owned()])?;
+        for promisor in self.promisors()? {
+            self.run(&["config", "--unset-all", &format!("remote.{promisor}.promisor")])?;
+        }
+        Ok(())
+    }
+
+    fn fetch_fork(&self, fork: &UpstreamFork) -> Result<()> {
+        let refs = fork.refs();
+        let branches = format!("+refs/heads/*:{refs}/heads/*");
+        let tags = format!("+refs/tags/*:{refs}/tags/*");
+        self.download(&self.repo, &["--prune", "--", &fork.address, &branches, &tags])?;
+        if fork.at.is_none()
+            && let Some(branch) = self.default_branch(&fork.address)?
+        {
+            self.run(&["symbolic-ref", &format!("{refs}/HEAD"), &format!("{refs}/heads/{branch}")])?;
+        }
+        Ok(())
+    }
+
+    fn download(&self, repo: &Repo, what: &[&str]) -> Result<()> {
         let fetch = ["fetch", "--progress", "--no-tags", "--recurse-submodules=no"];
-        self.network(&[&fetch, what].concat()).map(drop)
+        self.network(&without_packing(repo), &[&fetch, what].concat()).map(drop)
     }
 
     /// The same for a round that began at `since`. An answer that somebody else got after that is as good as an own one.
-    /// The repository stays free for other work meanwhile.
-    pub fn fetch_since(&self, since: SystemTime) -> Result<[Result<()>; 2]> {
-        let path = self.data("folay.asked")?;
-        let mut asked = project::lock(&path)?;
-        let tracking = self.upstream()?.map(|remote| remote.loaded());
+    /// The repository stays free for other work meanwhile. With `forward` the remote also gets what others have, which can
+    /// take long for one that is new. Returns how each of the two went.
+    pub fn ask_since(&self, since: SystemTime, from: &Remote, forward: bool) -> Result<[Result<()>; 2]> {
+        let tracking = match (from, &self.upstream_fork) {
+            (Remote::Own(key), _) => self.own_called(key)?.map(Own::loaded),
+            (Remote::Upstream, fork) => fork.as_ref().map(|fork| format!("{} {:?}", fork.refs(), fork.at)),
+        };
+        let mut asked = project::lock(&self.asked(from)?)?;
         let previous = serde_json::from_reader::<_, Answer>(&asked).ok();
         if previous.is_none() {
             // It was killed while it asked.
             self.clear_locks(asked.metadata()?.modified()?)?;
         }
-        let own = match previous {
+        let answer = match previous {
             Some(answer) if answer.tracking == tracking && (since..=SystemTime::now()).contains(&answer.began) => {
                 answer
             }
@@ -1183,18 +1531,79 @@ impl History {
                 asked.set_len(0)?;
                 asked.rewind()?;
                 let began = SystemTime::now();
-                let result = self.fetch(Remote::Own).map_err(|error| format!("{error:#}"));
+                let result = self.fetch(from).map_err(|error| format!("{error:#}"));
                 let answer = Answer { began, tracking, result };
                 serde_json::to_writer(&asked, &answer)?;
                 answer
             }
         };
-        // One checkout can hold several forks, each of a different upstream.
-        Ok([own.result.map_err(anyhow::Error::msg), self.fetch(Remote::Upstream)])
+        let is_there = answer.result.is_ok();
+        let forwarded = match from {
+            Remote::Own(key) if forward && is_there => self.own_called(key)?.map_or(Ok(()), |own| self.forward(own)),
+            _ => Ok(()),
+        };
+        Ok([answer.result.map_err(anyhow::Error::msg), forwarded])
     }
 
-    fn network(&self, args: &[&str]) -> Result<Vec<u8>> {
-        git::printed(args, self.git.network(&self.repo, args, true)?)
+    /// The file with the last answer of a remote. It is locked while somebody asks.
+    fn asked(&self, from: &Remote) -> Result<PathBuf> {
+        self.data(&match from {
+            Remote::Own(None) => "folay.asked".to_owned(),
+            Remote::Own(Some(name)) => format!("folay.asked.{}", name.as_str()),
+            Remote::Upstream => "folay.asked-upstream".to_owned(),
+        })
+    }
+
+    /// What a remote answered last. An error if somebody is waiting for it at the moment.
+    fn last_answer(&self, key: &RemoteKey) -> Result<Result<Option<Answer>, TryLockError>> {
+        let Ok(file) = File::open(self.asked(&Remote::Own(key.clone()))?) else { return Ok(Ok(None)) };
+        Ok(file.try_lock_shared().map(|()| serde_json::from_reader(&file).ok()))
+    }
+
+    /// Whether a remote answered when it was asked last. `None` if nobody did, or somebody is waiting for it.
+    fn has_answered(&self, key: &RemoteKey) -> Result<Option<bool>> {
+        Ok(self.last_answer(key)?.ok().flatten().map(|answer| answer.result.is_ok()))
+    }
+
+    /// Lets the others that are being asked finish, since what is new goes to one remote first. One that takes longer is
+    /// passed over.
+    pub fn wait_for(&self, others: &BTreeSet<RemoteKey>) -> Result<()> {
+        for key in others {
+            let path = self.asked(&Remote::Own(key.clone()))?;
+            while self.last_answer(key)?.is_err()
+                && path.metadata()?.modified()?.elapsed().is_ok_and(|time| time < PATIENCE)
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        Ok(())
+    }
+
+    /// Those that can take a push of another one along: they answer, and they do not merely lag, since what they lack then
+    /// can be much and is for their own rounds.
+    pub fn level(&self, keys: &BTreeSet<RemoteKey>) -> Result<Vec<Remote>> {
+        let (known, mut level) = (self.all_known()?, Vec::new());
+        for own in self.own()?.iter().filter(|own| keys.contains(&own.key)) {
+            if self.has_answered(&own.key)? == Some(true)
+                && let Some(there) = self.known(own)?
+            {
+                let others = known.iter().filter(|other| **other != there);
+                let lags = others.map(|other| self.is_ancestor(&there, other)).collect::<Result<Vec<_>>>()?;
+                level.extend((!lags.contains(&true)).then(|| Remote::Own(own.key.clone())));
+            }
+        }
+        Ok(level)
+    }
+
+    fn forward(&self, own: &Own) -> Result<()> {
+        match self.parcel(own, None)? {
+            Parcel::Commit { commit, onto } => self.send_to(own, &commit, onto.as_deref()).map(drop),
+            Parcel::Nothing | Parcel::Refused => Ok(()),
+        }
+    }
+
+    fn network(&self, repo: &Repo, args: &[&str]) -> Result<Vec<u8>> {
+        git::printed(args, self.git.network(repo, args, true)?)
     }
 
     fn is_ancestor(&self, older: &str, newer: &str) -> Result<bool> {
@@ -1202,10 +1611,10 @@ impl History {
     }
 
     /// The commit a remote had when it was asked, unless the branch has it already.
-    pub fn arrived(&self, from: Remote) -> Result<Option<String>> {
+    pub fn arrived(&self, from: &Remote) -> Result<Option<String>> {
         let commit = match (from, &self.upstream_fork) {
-            (Remote::Own, _) => match self.upstream()? {
-                Some(upstream) => self.commit_of(&upstream.loaded())?,
+            (Remote::Own(key), _) => match self.own_called(key)? {
+                Some(own) => self.commit_of(&own.loaded())?,
                 None => None,
             },
             (Remote::Upstream, Some(fork)) => self.fork_commit(fork)?,
@@ -1217,8 +1626,8 @@ impl History {
         })
     }
 
-    fn changes(&self, commit: &str, from: Remote) -> Result<BTreeSet<RelPath>> {
-        if from == Remote::Upstream {
+    fn changes(&self, commit: &str, from: &Remote) -> Result<BTreeSet<RelPath>> {
+        if *from == Remote::Upstream {
             let dir = self.dir.as_ref().map_or_else(|| "HEAD^{tree}".to_owned(), |dir| format!("HEAD:{dir}"));
             let own = self.ask(&["rev-parse", "-q", "--verify", &dir])?;
             let theirs = format!("{commit}^{{tree}}");
@@ -1447,10 +1856,14 @@ impl History {
         Ok(colliding)
     }
 
-    /// The remote that has what a partial clone left out.
+    /// The remotes that have what a partial clone left out.
+    fn promisors(&self) -> Result<Vec<&str>> {
+        let remotes = self.facts()?.config.keys().filter_map(|key| key.strip_prefix("remote."));
+        Ok(remotes.filter_map(|key| key.strip_suffix(".promisor")).collect())
+    }
+
     fn promisor(&self) -> Result<Option<&str>> {
-        let mut remotes = self.facts()?.config.keys().filter_map(|key| key.strip_prefix("remote."));
-        Ok(remotes.find_map(|key| key.strip_suffix(".promisor")))
+        Ok(self.promisors()?.first().copied())
     }
 
     /// Loads what a partial clone left out of a commit, so that nothing waits for the network later.
@@ -1471,12 +1884,47 @@ impl History {
                 trees.push(RelPath::parse(&(above + ".gitattributes"))?.pathspec());
             }
         }
+        self.load(&self.repo, promisor, &trees)
+    }
+
+    /// The same for files that two remotes changed, which git has to read to merge them, whichever folder they are in. The
+    /// one that was just asked has the version that both come from.
+    fn load_for_merge(&self, repo: &Repo, remote: &str, one: &str, two: &str) -> Result<()> {
+        if self.promisor()?.is_none() {
+            return Ok(());
+        }
+        let Some(base) = self.ask(&["merge-base", one, two])?.filter(|base| base != one && base != two) else {
+            return Ok(());
+        };
+        let changed = |to| {
+            let range = ["diff-tree", "-r", "--name-only", "--no-renames", "-z", &base, to];
+            self.git.paths(&self.repo, &range)
+        };
+        let both: Vec<_> = (&changed(one)? & &changed(two)?).iter().map(RelPath::pathspec).collect();
+        for some in both.chunks(100) {
+            let trees = [&base, one, two].map(|commit| format!("{commit}^{{tree}}"));
+            let list = [&trees[..], &["--".to_owned()], some].concat();
+            self.load(repo, remote, &list)?;
+        }
+        Ok(())
+    }
+
+    /// From this remote, or else from one that promised to have everything.
+    fn load(&self, repo: &Repo, remote: &str, trees: &[String]) -> Result<()> {
         let mut list = vec!["rev-list", "--objects", "--no-object-names", "--missing=print"];
         list.extend(trees.iter().map(String::as_str));
         // A clone that lacks folders as well cannot tell.
         let Some(printed) = self.ask(&list)? else { return Ok(()) };
         let missing: Vec<_> = printed.lines().filter_map(|line| line.strip_prefix('?')).collect();
-        missing.chunks(500).try_for_each(|some| self.download(&[&[promisor], some].concat()))
+        let mut loaded = Ok(());
+        let others = self.promisors()?.into_iter().filter(|other| *other != remote);
+        for remote in std::iter::once(remote).chain(others) {
+            loaded = missing.chunks(500).try_for_each(|some| self.download(repo, &[&[remote], some].concat()));
+            if loaded.is_ok() {
+                break;
+            }
+        }
+        loaded
     }
 
     fn read_stage_entry(&self, path: &RelPath, stage: &str) -> Result<Option<(String, String)>> {
@@ -1566,15 +2014,26 @@ impl History {
     }
 
     /// How a commit comes in. What rules give up of ours for it is kept aside.
-    pub fn way(&self, commit: &str, from: Remote, rules: ConflictRules<'_>, mode: PullMode) -> Result<Way> {
-        let dir = self.dir.as_ref().filter(|_| from == Remote::Upstream);
+    pub fn way(&self, commit: &str, from: &Remote, rules: ConflictRules<'_>, mode: PullMode) -> Result<Way> {
+        let is_own = *from != Remote::Upstream;
+        let dir = self.dir.as_ref().filter(|_| !is_own);
         let place = |commit: &str| dir.map_or_else(|| Ok(commit.to_owned()), |dir| self.below(dir, commit));
-        let Some(start) = self.start()? else { return Ok(Way::Ahead(Step { from: None, to: place(commit)? })) };
+        let Some(start) = self.start()? else {
+            return Ok(Way::Ahead(Step { from: None, to: place(commit)? }, Vec::new()));
+        };
         if self.is_ancestor(&start, commit)? {
-            return Ok(Way::Ahead(Step { from: Some(start), to: commit.to_owned() }));
+            return Ok(Way::Ahead(Step { from: Some(start), to: commit.to_owned() }, Vec::new()));
         }
-        let mut judge = Judge { rules, mine: 2, given_up: Vec::new() };
-        let mut done = if from == Remote::Own && rules.default == Conflict::Rebase {
+        // With one remote of its own, a layer has nothing that remotes disagree about.
+        if is_own
+            && self.own()?.len() > 1
+            && let Some((to, held)) = self.meeting_point(&start, commit, rules)?
+        {
+            return Ok(Way::Ahead(Step { from: Some(start), to }, held));
+        }
+        let mut judge = Judge { rules, mine: 2, given_up: Vec::new(), held: None };
+        // A rebase would make new commits of those that another remote has already.
+        let mut done = if is_own && rules.default == Conflict::Rebase && self.is_all_unsent(&start, commit)? {
             judge.mine = 3;
             self.replay(&start, commit, &mut judge)?
         } else {
@@ -1597,7 +2056,108 @@ impl History {
         if judge.mine == 2 {
             done.onto = self.commit_tree(&done.joined.tree, &[&start, commit], "Merge", &self.repo)?;
         }
-        Ok(Way::Ahead(Step { from: Some(start), to: done.onto }))
+        Ok(Way::Ahead(Step { from: Some(start), to: done.onto }, Vec::new()))
+    }
+
+    /// Whether no remote has any of the commits that `start` has and `other` lacks.
+    fn is_all_unsent(&self, start: &str, other: &str) -> Result<bool> {
+        let count = |but: &[String]| {
+            let list = ["rev-list", "--count", start, "--not", other];
+            self.run(&[&list, but.iter().map(String::as_str).collect::<Vec<_>>().as_slice()].concat())
+        };
+        Ok(self.own()?.len() < 2 || count(&[])? == count(&self.all_known()?)?)
+    }
+
+    /// Where a branch goes that has nothing of its own: to the remote that has everything, or to a merge of those that
+    /// differ. It follows from what they have and from nothing else. A merge that was made here before and arrived nowhere
+    /// is left behind, since every device would go on merging the merges of the others.
+    fn meeting_point(
+        &self,
+        start: &str,
+        commit: &str,
+        rules: ConflictRules<'_>,
+    ) -> Result<Option<(String, Vec<Held>)>> {
+        let mut heads = self.offered()?;
+        // The remote in `from` comes in with another history too, and only a merge of this device can do that. Its remote can
+        // have gone on from the commit since.
+        let has_it = heads.iter().map(|head| Ok(head == commit || self.is_ancestor(commit, head)?));
+        if !has_it.collect::<Result<Vec<_>>>()?.contains(&true) {
+            return Ok(None);
+        }
+        let unsent =
+            [&["rev-list", start, "--not"][..], &heads.iter().map(String::as_str).collect::<Vec<_>>()].concat();
+        let unsent = git::text(&self.run(&unsent)?)?;
+        let made = git::text(&self.run(&["for-each-ref", "--format=%(objectname)", MET])?)?;
+        let made: BTreeSet<_> = made.lines().collect();
+        if !unsent.lines().all(|commit| made.contains(commit)) {
+            return Ok(None);
+        }
+        for commit in heads.clone() {
+            let others = heads.iter().filter(|other| **other != commit).map(|other| self.is_ancestor(&commit, other));
+            if others.collect::<Result<Vec<_>>>()?.contains(&true) {
+                heads.remove(&commit);
+            }
+        }
+        let mut heads = heads.into_iter();
+        let Some(mut to) = heads.next() else { return Ok(None) };
+        let (mut held, mut merges) = (Vec::new(), BTreeSet::new());
+        for other in heads {
+            let Some((merge, more)) = self.meet(&to, &other, rules)? else { return Ok(None) };
+            merges.insert(merge.clone());
+            to = merge;
+            held.extend(more);
+        }
+        let old =
+            made.iter().filter(|commit| !merges.contains(**commit)).map(|commit| format!("delete {MET}/{commit}\n"));
+        let new = merges.iter().map(|commit| format!("update {MET}/{commit} {commit}\n"));
+        self.move_refs("folay pull", &old.chain(new).collect::<String>())?;
+        Ok(Some((to, held)))
+    }
+
+    /// Merges what two remotes have, on each device to the same commit. The later of the two stands for `mine`. Where both
+    /// changed the same lines and no rule takes a side, it goes ahead and the version of the other one is held. `None` if
+    /// somebody has to decide about a path that this layer cannot hold.
+    fn meet(&self, one: &str, two: &str, rules: ConflictRules<'_>) -> Result<Option<(String, Vec<Held>)>> {
+        let time = |commit: &str| -> Result<i64> {
+            let printed = git::text(&self.run(&["rev-list", "-n", "1", "--timestamp", commit])?)?;
+            Ok(printed.split(' ').next().unwrap_or_default().parse()?)
+        };
+        let (later, other) = if (time(one)?, one) > (time(two)?, two) { (one, two) } else { (two, one) };
+        let mut judge = Judge { rules, mine: 2, given_up: Vec::new(), held: Some(BTreeSet::new()) };
+        let joined = self.join(later, other, None, &mut judge)?;
+        if !joined.open.is_empty() {
+            return Ok(None);
+        }
+        for (path, content) in &judge.given_up {
+            self.save_aside(path, content)?;
+        }
+        let mut repo = self.repo.clone();
+        // A signature is another one on each device, and it has to be one of the person that the commit names.
+        if !self.is_signing()? {
+            repo.env.extend(self.made_by(later)?.0);
+        }
+        let to = self.commit_tree(&joined.tree, &[later, other], "Merge", &repo)?;
+        let paths = judge.held.unwrap_or_default();
+        if paths.is_empty() {
+            return Ok(Some((to, Vec::new())));
+        }
+        let mut before = match self.ask(&["merge-base", later, other])? {
+            Some(base) => self.read_tree_at(&base, &paths)?,
+            None => BTreeMap::new(),
+        };
+        // Where the other one has a folder, it is the later one whose file waits.
+        let mut versions = self.read_tree_at(later, &paths)?;
+        versions.extend(self.read_tree_at(other, &paths)?);
+        let held = versions.into_iter().map(|(path, version)| (path.clone(), before.remove(&path), version));
+        Ok(Some((to, held.collect())))
+    }
+
+    /// Whether the history of a remote is one of its own, which only a person can want to be joined with the others.
+    pub fn is_stranger(&self, commit: &str) -> Result<bool> {
+        Ok(match self.start()? {
+            Some(start) => self.ask(&["merge-base", &start, commit])?.is_none(),
+            None => false,
+        })
     }
 
     fn ensure_index_free(&self) -> Result<()> {
@@ -1675,7 +2235,7 @@ impl History {
             others = git::text(&self.git.run(&apart, &["write-tree", "--missing-ok"])?)?;
         }
         if self.kind == Kind::Inplace {
-            self.unstage(from.as_deref(), &(&self.staged()? & &self.changes(to, Remote::Own)?))?;
+            self.unstage(from.as_deref(), &(&self.staged()? & &self.changes(to, &Remote::Own(None))?))?;
             self.run(&["read-tree", "-i", "-m", &start, to])?;
         } else {
             self.run(&["update-ref", &recovery.writing, &others])?;
@@ -1692,9 +2252,9 @@ impl History {
     /// Joins commits of both sides in the files, and leaves to the user what no rule decides. `edited` are paths of a
     /// layer in place whose files hold edits. Git leaves files alone that such a layer does not supply, apart from a few
     /// cases that are undone here.
-    pub fn merge(&self, way: &Unsettled, from: Remote, edited: &BTreeSet<RelPath>) -> Result<()> {
+    pub fn merge(&self, way: &Unsettled, from: &Remote, edited: &BTreeSet<RelPath>) -> Result<()> {
         let Unsettled { onto, stopped_at, joined } = way;
-        let subtree = self.dir.as_ref().filter(|_| from == Remote::Upstream).map(|dir| format!("-Xsubtree={dir}"));
+        let subtree = self.dir.as_ref().filter(|_| *from == Remote::Upstream).map(|dir| format!("-Xsubtree={dir}"));
         let first = stopped_at.as_ref().map(|commit| format!("{commit}^"));
         let mut action = if self.kind == Kind::Inplace { vec!["-c", "core.fileMode=false"] } else { Vec::new() };
         match &first {
@@ -1726,7 +2286,7 @@ impl History {
     }
 
     fn leave_open(&self, action: &[&str], joined: &Joined) -> Result<()> {
-        let output = self.git.try_run(&self.repo, action)?;
+        let output = self.git.try_run(&without_packing(&self.repo), action)?;
         if self.unmerged()?.is_empty() {
             if self.in_merge_or_rebase()? {
                 self.abort()?;
@@ -1769,7 +2329,10 @@ impl History {
     /// The merge of two commits, computed without touching a file. The commit that both come from is for git to find if
     /// it is not given.
     fn join(&self, ours: &str, theirs: &str, base: Option<&str>, judge: &mut Judge<'_>) -> Result<Joined> {
-        let (tree, stages) = self.merge_tree(ours, theirs, base)?;
+        // Every device has to come to the same tree, also one whose clone lacks files that may have been renamed.
+        let mut repo = self.repo.clone();
+        repo.config.extend(judge.held.iter().map(|_| ("merge.renames".to_owned(), "false".to_owned())));
+        let (tree, stages) = self.merge_tree(&repo, ours, theirs, base)?;
         if stages.is_empty() {
             return Ok(Joined { tree, ..Joined::default() });
         }
@@ -1789,21 +2352,45 @@ impl History {
         let (mut decided, mut open) = (BTreeSet::new(), BTreeSet::new());
         for (path, [base, ours, theirs]) in clashes {
             let (mine, other) = if judge.mine == 2 { (ours, theirs) } else { (theirs, ours) };
-            // Only a person can tell what becomes of a file and a folder with one name.
-            let own = self.within(&path).filter(|_| !files.iter().any(|file| file.is_below(&path)));
-            let entry = match (own.as_ref().map(|own| judge.rules.for_path(own)), mine, other) {
-                (Some(rule @ (Conflict::Mine | Conflict::Theirs)), mine, other) => {
+            // Only a person can tell what becomes of a file and a folder with one name. The folder stays if the file can wait.
+            let is_folder = files.iter().any(|file| file.is_below(&path));
+            let own = self.within(&path);
+            let may_hold = own.as_ref().is_some_and(|own| (judge.rules.may_hold)(own));
+            if let (true, true, Some(own), Some(held)) = (is_folder, may_hold, &own, &mut judge.held) {
+                held.insert(own.clone());
+                decided.insert(path);
+                continue;
+            }
+            let own = own.filter(|_| !is_folder);
+            let rule = own.as_ref().map(|own| judge.rules.for_path(own));
+            let takes_side = matches!(rule, Some(Conflict::Mine | Conflict::Theirs));
+            // Of a change and a removal, the change stays.
+            let is_file = |entry: &Option<Entry>| entry.as_ref().is_some_and(|(mode, _)| mode != "160000");
+            let holds = !takes_side && may_hold && is_file(&mine) && is_file(&other) && judge.held.is_some();
+            let entry = match (rule, mine, other) {
+                (Some(rule), mine, other) if takes_side || holds => {
                     let blob = |entry: Option<&Entry>| entry.map(|entry| self.blob(entry)).transpose();
                     let (content, theirs) = (blob(mine.as_ref())?, blob(other.as_ref())?);
-                    let (side, winner) = if rule == Conflict::Mine { ("--ours", mine) } else { ("--theirs", other) };
+                    let is_theirs = rule == Conflict::Theirs;
+                    let (side, winner) = if is_theirs { ("--theirs", other) } else { ("--ours", mine) };
+                    let settings = match (&content, &theirs) {
+                        (Some(content), Some(theirs)) if holds => {
+                            self.joined_settings(&path, content, blob(base.as_ref())?.as_ref(), theirs)
+                        }
+                        _ => None,
+                    };
+                    if holds && settings.is_none() {
+                        judge.held.get_or_insert_default().extend(own.clone());
+                    }
                     let merged = match (&content, &theirs) {
+                        _ if settings.is_some() => settings,
                         (Some(content), Some(theirs)) => self
                             .git
                             .merge_file(content, blob(base.as_ref())?.as_ref(), theirs, "theirs", Some(side))
                             .ok(),
                         _ => None,
                     };
-                    if rule == Conflict::Theirs {
+                    if is_theirs {
                         judge.given_up.extend(own.zip(content));
                     }
                     match (winner, merged) {
@@ -1814,7 +2401,6 @@ impl History {
                         (winner, _) => winner,
                     }
                 }
-                // Of a change and a removal, the change stays.
                 (Some(_), Some(one), None) | (Some(_), None, Some(one)) => Some(one),
                 _ => {
                     open.insert(path);
@@ -1830,14 +2416,27 @@ impl History {
         Ok(Joined { tree: git::text(&self.git.run(&apart, &["write-tree", "--missing-ok"])?)?, decided, open })
     }
 
+    /// Settings of folay with what both sides changed, if that goes together key by key.
+    fn joined_settings(
+        &self,
+        path: &RelPath,
+        ours: &Content,
+        base: Option<&Content>,
+        theirs: &Content,
+    ) -> Option<Content> {
+        self.within(path).filter(|path| path.as_str() == CONFIG)?;
+        let base = base.and_then(Content::as_text).unwrap_or_default();
+        config::joined(ours.as_text()?, base, theirs.as_text()?, None).ok()?.map(|text| Content::text(&text))
+    }
+
     /// The tree that git makes of two commits, and the versions of the paths that it could not merge.
-    fn merge_tree(&self, ours: &str, theirs: &str, base: Option<&str>) -> Result<(String, Vec<Stage>)> {
+    fn merge_tree(&self, repo: &Repo, ours: &str, theirs: &str, base: Option<&str>) -> Result<(String, Vec<Stage>)> {
         let failed = |output: &Output| String::from_utf8_lossy(&output.stderr).trim().to_owned();
         if self.git.version >= if base.is_some() { (2, 40) } else { (2, 38) } {
             let base = base.map(|base| format!("--merge-base={base}"));
             let mut args = vec!["merge-tree", "--write-tree", "-z", "--no-messages"];
             args.extend(["--allow-unrelated-histories"].into_iter().chain(base.as_deref()).chain([ours, theirs]));
-            let output = self.git.try_run(&self.repo, &args)?;
+            let output = self.git.try_run(repo, &args)?;
             ensure!(output.status.code().is_some_and(|code| code < 2), "{}", failed(&output));
             let end = output.stdout.iter().position(|byte| *byte == 0).context("git named no tree")?;
             let (tree, stages) = output.stdout.split_at(end);
@@ -1845,6 +2444,7 @@ impl History {
         }
         let temp = tempfile::tempdir()?;
         let mut preview = self.with_index(&temp)?;
+        preview.config.clone_from(&repo.config);
         preview.work_tree = temp.path().join("tree");
         fs::create_dir(&preview.work_tree)?;
         preview.git_dir = Some(self.data(".")?);
@@ -1893,10 +2493,14 @@ impl History {
     fn commit_tree(&self, tree: &str, parents: &[&str], text: &str, repo: &Repo) -> Result<String> {
         let mut args = vec!["commit-tree", tree, "-m", text];
         args.extend(parents.iter().flat_map(|parent| ["-p", parent]));
-        if self.config("commit.gpgsign")?.is_some_and(|value| !matches!(value, "false" | "no" | "off" | "0")) {
+        if self.is_signing()? {
             args.push("-S");
         }
         git::text(&self.git.run(repo, &args)?)
+    }
+
+    fn is_signing(&self) -> Result<bool> {
+        Ok(self.config("commit.gpgsign")?.is_some_and(|value| !matches!(value, "false" | "no" | "off" | "0")))
     }
 
     /// Paths that either side changed in a layer in place and whose files here are others.
@@ -1938,26 +2542,132 @@ impl History {
             Pushed::Ready(last) => last,
             other => return Ok(other),
         };
-        let Some(upstream) = self.upstream()? else {
+        if self.own()?.is_empty() {
             self.finish_push()?;
             return Ok(Pushed::Kept);
-        };
-        // Commits that do not concern the layer are not folay's to send, though they go along with those that do.
-        let ahead = format!("{}..{last}", upstream.tracking());
-        let is_ahead = self.ask(&["rev-list", "--count", &ahead, "--", &self.scope()])?.as_deref() != Some("0");
-        Ok(if is_ahead { Pushed::Ready(last) } else { Pushed::Nothing })
+        }
+        Ok(Pushed::Ready(last))
     }
 
-    /// Sends the commits up to this one. The one of folay is taken back if it does not arrive.
-    pub fn deliver(&self, last: &str) -> Result<Pushed> {
-        let upstream = self.upstream()?.context("there is no remote")?;
-        let arrived = self.send_to(&upstream, last);
-        if matches!(arrived, Ok(true)) {
+    /// Whether commits may be sent. Those that do not concern the layer are not folay's to send, though they go along with
+    /// those that do. A merge of what remotes have is no secret to them.
+    fn may_send(&self, last: &str) -> Result<bool> {
+        let (known, scope) = (self.all_known()?, self.scope());
+        let unsent = ["rev-list", "-n", "1", last, "--not"];
+        let known: Vec<_> = known.iter().map(String::as_str).collect();
+        let is_there =
+            |more: &[&str]| Ok::<_, anyhow::Error>(!self.run(&[&unsent[..], &known, more].concat())?.is_empty());
+        Ok(known.is_empty() || is_there(&["--", &scope])? || !is_there(&["--no-merges"])?)
+    }
+
+    /// The commit of this device comes first. Without one that may be sent, a remote gets the newest that others have.
+    fn parcel(&self, own: &Own, last: Option<&str>) -> Result<Parcel> {
+        let there = self.known(own)?;
+        if let Some(last) = last
+            && self.may_send(last)?
+        {
+            return Ok(match &there {
+                Some(there) if self.is_ancestor(last, there)? => Parcel::Nothing,
+                Some(there) if !self.is_ancestor(there, last)? => Parcel::Refused,
+                _ => Parcel::Commit { commit: last.to_owned(), onto: there },
+            });
+        }
+        for other in self.offered()? {
+            let is_newer = match &there {
+                Some(there) => *there != other && self.is_ancestor(there, &other)?,
+                None => true,
+            };
+            if is_newer {
+                return Ok(Parcel::Commit { commit: other, onto: there });
+            }
+        }
+        Ok(Parcel::Nothing)
+    }
+
+    /// Whether one of these remotes lacks a commit, or has one that is missing here.
+    pub fn is_behind(&self, remotes: &[Remote]) -> Result<bool> {
+        let last = self.start()?;
+        for own in self.own()?.iter().filter(|own| remotes.contains(&Remote::Own(own.key.clone()))) {
+            if !matches!(self.parcel(own, last.as_deref())?, Parcel::Nothing) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Sends each remote what it lacks of the commits up to this one. The one of folay is taken back if it arrives
+    /// nowhere. Once a remote has it, it is for the others to catch up.
+    ///
+    /// One remote comes first, and it is the same one on every device. It puts simultaneous pushes in an order, as a single
+    /// remote does. If each device began with another one, their remotes would go on differing.
+    pub fn deliver(&self, last: &str, to: &[Remote]) -> Result<Answered<Pushed>> {
+        let mut open = Vec::new();
+        for own in self.own()?.iter().filter(|own| to.contains(&Remote::Own(own.key.clone()))) {
+            open.push((self.has_answered(&own.key)? == Some(false), own.place(), &own.key));
+        }
+        open.sort_unstable();
+        let mut open: Vec<_> = open.into_iter().map(|(.., key)| Remote::Own(key.clone())).collect();
+        let send = |history: &Self, remote: &Remote| {
+            let Remote::Own(key) = remote else { return Ok(Pushed::Nothing) };
+            let own = history.own_called(key)?.context("there is no such remote")?;
+            Ok(match history.parcel(own, Some(last))? {
+                Parcel::Nothing => Pushed::Nothing,
+                Parcel::Commit { commit, onto } if history.send_to(own, &commit, onto.as_deref())? => Pushed::Sent,
+                Parcel::Commit { .. } | Parcel::Refused => Pushed::Refused,
+            })
+        };
+        let mut delivered = Answered::new();
+        while !open.is_empty() {
+            let first = vec![open.remove(0)];
+            // Somebody who is there can be asked by one at a time.
+            let next = if open.is_empty() || !self.git.unattended {
+                self.with_each(first, send)
+            } else {
+                std::thread::scope(|scope| {
+                    let (done, heard) = mpsc::channel();
+                    let sending = scope.spawn(move || {
+                        let result = self.with_each(first, send);
+                        let _ = done.send(());
+                        result
+                    });
+                    // One that takes its time keeps nothing from the others.
+                    if heard.recv_timeout(PATIENCE).is_err() {
+                        delivered.extend(self.with_each(std::mem::take(&mut open), send));
+                    }
+                    project::joined(sending)
+                })
+            };
+            let is_there = matches!(next.as_slice(), [(_, Ok(Pushed::Sent | Pushed::Nothing))]);
+            let is_refused = matches!(next.as_slice(), [(_, Ok(Pushed::Refused))]);
+            delivered.extend(next);
+            if is_there {
+                delivered.extend(self.with_each(std::mem::take(&mut open), send));
+            } else if is_refused {
+                break;
+            }
+        }
+        if delivered.iter().any(|(_, result)| matches!(result, Ok(Pushed::Sent))) {
             self.finish_push()?;
         } else {
             self.take_back()?;
         }
-        Ok(if arrived? { Pushed::Sent } else { Pushed::Refused })
+        Ok(delivered)
+    }
+
+    /// How each remote compared to what is here when it was last heard of.
+    pub fn distances(&self) -> Result<Vec<Distance<'_>>> {
+        let start = self.start()?;
+        let distance = |own| {
+            let range = self.known(own)?.zip(start.as_ref()).map(|(there, here)| format!("{there}...{here}"));
+            let counts = range.map(|range| self.run(&["rev-list", "--left-right", "--count", &range])).transpose()?;
+            let counts = counts.map(|counts| git::text(&counts)).transpose()?;
+            let counts = counts.and_then(|counts| {
+                let (theirs, ours) = counts.split_once('\t')?;
+                Some([theirs.parse().ok()?, ours.parse().ok()?])
+            });
+            Ok((own, counts))
+        };
+        self.own()?.iter().map(distance).collect()
     }
 
     /// Ends what a run that was cut short left. A step that it began is handed back, to be carried out from the start. A
@@ -2010,10 +2720,9 @@ impl History {
     fn take_back(&self) -> Result<()> {
         let Some((mark, own)) = self.pending_push()? else { return Ok(()) };
         let (before, head) = (self.commit_of(&format!("{own}^"))?, self.head_commit()?);
-        let has_arrived = match self.upstream()? {
-            Some(upstream) => self.is_ancestor(&own, &upstream.tracking())?,
-            None => false,
-        };
+        let known = self.all_known()?;
+        let has_arrived = known.iter().map(|known| self.is_ancestor(&own, known)).collect::<Result<Vec<_>>>()?;
+        let has_arrived = has_arrived.contains(&true);
         let is_last = head.as_ref() == Some(&own) && !has_arrived && !self.in_merge_or_rebase()?;
         // The branch is still here if folay was killed before it moved. The index comes first, since a git of the user
         // that commits holds it.
@@ -2030,34 +2739,29 @@ impl History {
         self.move_refs("folay push: taken back", &format!("{}delete {mark} {own}\n", if is_last { &back } else { "" }))
     }
 
-    /// Returns false if the remote has commits that are missing here.
-    fn send_to(&self, upstream: &Upstream, commit: &str) -> Result<bool> {
+    /// The commit goes on from `last`, and that is all it may replace. What is known by now can be more. Returns false if the
+    /// remote has commits that are missing here.
+    fn send_to(&self, own: &Own, commit: &str, last: Option<&str>) -> Result<bool> {
         // Merges and commits made with `folay git` may have bypassed automatic staging.
         let entries = self.entries(Some(commit))?;
         let mut refused = self.escaping_links(&entries)?;
-        if !refused.is_empty()
-            && let Some(base) = self.commit_of(&upstream.tracking())?
-        {
-            let previous = self.entries(Some(&base))?;
+        for known in if refused.is_empty() { Vec::new() } else { self.all_known()? } {
+            let previous = self.entries(Some(&known))?;
             refused.retain(|path| entries.get(path) != previous.get(path));
         }
         ensure!(refused.is_empty(), "{}: symlink points outside the layer or into .git", listed(&refused));
+        if let Some(promisor) = self.promisor()? {
+            // Git would load what a partial clone left out bit by bit, and older versions from one remote only.
+            let what = std::iter::once(commit.to_owned()).chain(last.iter().map(|last| format!("^{last}")));
+            self.load(&self.repo, promisor, &what.collect::<Vec<_>>())?;
+        }
         // Only a fast-forward of the branch we saw can succeed. The lease also catches deletion between
         // fetch and push, which Git would otherwise take as permission to create the branch anew.
-        let branch = format!("refs/heads/{}", upstream.branch);
-        let last = match self.commit_of(&upstream.tracking())? {
-            Some(last) => Some(last),
-            None => self.commit_of(&upstream.loaded())?,
-        };
-        if let Some(last) = &last
-            && !self.is_ancestor(last, commit)?
-        {
-            return Ok(false);
-        }
+        let branch = format!("refs/heads/{}", own.branch);
         let target = format!("{commit}:{branch}");
-        let lease = format!("--force-with-lease={branch}:{}", last.as_deref().unwrap_or_default());
-        let args = ["push", "--porcelain", "--progress", &lease, "--", &upstream.remote, &target];
-        let output = self.git.network(&self.repo, &args, false)?;
+        let lease = format!("--force-with-lease={branch}:{}", last.unwrap_or_default());
+        let args = ["push", "--porcelain", "--progress", &lease, "--", &own.remote, &target];
+        let output = self.git.network(&self.reaching(slice::from_ref(own)), &args, false)?;
         // Two pushes at the same moment can both find the branch where they expect it, and one then finds it locked.
         let says = |text: &[u8], what: &str| String::from_utf8_lossy(text).contains(what);
         let behind = says(&output.stdout, "[rejected]")
@@ -2065,9 +2769,36 @@ impl History {
             || says(&output.stderr, "cannot lock ref");
         ensure!(output.status.success() || behind, "{}", String::from_utf8_lossy(&output.stderr).trim());
         if !behind {
-            self.run(&["update-ref", &upstream.loaded(), commit])?;
+            let moved = [own.tracking(), own.loaded()].map(|name| format!("update {name} {commit}\n"));
+            self.move_refs("folay push: sent", &moved.concat())?;
         }
         Ok(!behind)
+    }
+
+    /// What somebody marked as resolved can still have git's marks, where the edit went to another file. They end with the
+    /// name of the commit that comes in.
+    fn ensure_unmarked(&self) -> Result<()> {
+        let mark = format!(">>>>>>> {}", read_or_empty(&self.data("MERGE_HEAD")?)?.trim_end());
+        let differ =
+            |from| self.git.paths(&self.repo, &["diff", "--cached", "--name-only", "--no-renames", "-z", from]);
+        let by_hand: Vec<_> = (&differ("HEAD")? & &differ("MERGE_HEAD")?).iter().map(RelPath::pathspec).collect();
+        for some in by_hand.chunks(100) {
+            let search = ["grep", "--cached", "--fixed-strings", "-l", "-z", "-e", &mark, "--"];
+            let some: Vec<_> = some.iter().map(String::as_str).collect();
+            // Git fails if it finds nothing.
+            let output = self.git.try_run(&self.repo, &[&search, some.as_slice()].concat())?;
+            if output.status.success() {
+                let names = output.stdout.split(|byte| *byte == 0).filter_map(|name| std::str::from_utf8(name).ok());
+                let marked = names.filter_map(|name| RelPath::parse(name).ok()).collect();
+                let text = format!(
+                    "{} still has the marks of a clash in {}. Edit it there and add it again",
+                    listed(&marked),
+                    self.repo.work_tree.display()
+                );
+                return Err(Waits(text).into());
+            }
+        }
+        Ok(())
     }
 
     /// Puts one commit on the branch, or says that the branch moved.
@@ -2079,8 +2810,9 @@ impl History {
         stage: &Fill<'_>,
     ) -> Result<Pushed> {
         if self.in_merge()? {
+            self.ensure_unmarked()?;
             // Git commits a merge only as a whole.
-            self.run(&["commit", "-q", "--no-edit"])?;
+            self.git.run(&without_packing(&self.repo), &["commit", "-q", "--no-edit"])?;
         }
         let start = self.start()?;
         let staged = if self.kind == Kind::Checkout { BTreeSet::new() } else { self.staged()? };

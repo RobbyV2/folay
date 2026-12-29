@@ -592,8 +592,8 @@ fn the_command_for_a_clash_works_from_the_layers_folder() {
     d[1].write("A", "there\n");
     d[1].folay(&["push"]);
     let error = d[0].folay_fails(&["pull"]);
-    assert!(error.contains("folay git add :/app/A"), "{error}");
-    assert!(d[0].folay(&["status"]).contains("folay git add :/app/A"));
+    assert!(error.contains("folay git -l mine add :/app/A"), "{error}");
+    assert!(d[0].folay(&["status"]).contains("folay git -l mine add :/app/A"));
     c.write("app/A", "both\n");
     d[0].folay(&["git", "add", ":/app/A"]);
     d[0].folay(&["push"]);

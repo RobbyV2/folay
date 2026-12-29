@@ -2,15 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use anyhow::{Context, Error, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::LayerName;
+use crate::config::{Flow, LayerName};
 use crate::files::{Content, Files, Hash};
 use crate::path::RelPath;
 use crate::plan::{CONFIG, Link, Plan, Root};
 use crate::project::Project;
+use crate::source::Remote;
 
 /// A layer together with the place its files come from. When a layer moves to another address, branch or folder, edits
 /// made before stay with the old place and are not mistaken for edits of the new one.
@@ -64,12 +66,9 @@ pub struct Record {
     /// The filter must also protect unpublished provider inputs which are not yet placements.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub unignored: BTreeSet<RelPath>,
-    /// Clashes undone by an automatic pull, reported by `status` until resolved or pulled cleanly.
+    /// What the last pull and the last push with each remote of a layer failed on.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub auto_clashes: BTreeMap<LayerName, BTreeSet<RelPath>>,
-    /// What the last pull and the last push of a layer failed on.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub failed: BTreeMap<LayerName, BTreeMap<String, String>>,
+    pub failing: BTreeMap<LayerName, Vec<Failure>>,
     /// The metadata of each generated file whose upload has begun and is not done. No push sends it.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub uploading: BTreeMap<RelPath, BTreeSet<RelPath>>,
@@ -84,6 +83,38 @@ pub struct Record {
     /// ends the clash.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub override_clashes: BTreeMap<RelPath, Hash>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Failure {
+    pub flow: Flow,
+    pub remote: Remote,
+    /// When it first failed after it had succeeded.
+    pub since: SystemTime,
+    pub reason: String,
+    /// Whether the remote could not even be asked.
+    pub is_silent: bool,
+    /// Paths that commits on both sides changed.
+    pub clashes: BTreeSet<RelPath>,
+}
+
+impl Failure {
+    /// For the user, who may know already which remote it is about.
+    pub fn told(&self, is_known: bool) -> String {
+        let seconds = self.since.elapsed().unwrap_or_default().as_secs();
+        let time = match seconds {
+            0..60 => format!("{seconds} s"),
+            60..3600 => format!("{} min", seconds / 60),
+            3600..86_400 => format!("{} h", seconds / 3600),
+            _ => format!("{} d", seconds / 86_400),
+        };
+        let what = match self.remote.name().filter(|_| !is_known) {
+            Some(remote) => self.flow.with(remote),
+            None => self.flow.to_string(),
+        };
+        let state = if is_known && self.is_silent { "unreachable".to_owned() } else { format!("{what} fails") };
+        format!("{state} for {time}: {}", self.reason)
+    }
 }
 
 /// The record of a worktree, and the contents that belong to it.
@@ -253,6 +284,15 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// Ends what is noted about a failure, and returns it.
+    pub fn recovered(&mut self, layer: &LayerName, flow: Flow, remote: &Remote) -> Option<Failure> {
+        let failing = self.failing.get_mut(layer)?;
+        let at = failing.iter().position(|failure| (failure.flow, &failure.remote) == (flow, remote))?;
+        let failure = failing.remove(at);
+        self.failing.retain(|_, failing| !failing.is_empty());
+        Some(failure)
     }
 
     /// Undo new registrations discovered by a rejected rule. Files already in the previous

@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::cli::Cli;
-use crate::config::{GitEvent, Loaded, Trigger, write_text};
+use crate::config::{Flow, GitEvent, Loaded, Trigger, write_text};
 use crate::files;
 use crate::git::Git;
 use crate::project::Project;
-use crate::sync::{self, Due, Layers};
+use crate::sync::{self, Due, Via};
 
 const HOOK_START: &str = "# folay start";
 const HOOK_END: &str = "# folay end";
@@ -42,7 +42,8 @@ fn answer(cli: &Cli, event: GitEvent, args: &[String]) -> Result<()> {
         fs::File::options().write(true).open(project.watched())?.set_modified(std::time::SystemTime::now())?;
     }
     let fired = Due::Fired(BTreeSet::from([Trigger::Git(event)]));
-    sync::run(cli, &cli.folder, if is_watched { &Due::Files } else { &fired }, std::time::SystemTime::now())
+    let due = if is_watched { &Due::Files } else { &fired };
+    sync::run(cli, &cli.folder, due, &Via::All, std::time::SystemTime::now())
 }
 
 /// Keeps the project's git hooks aligned with the `pull`/`push` triggers in `loaded`.
@@ -53,7 +54,9 @@ pub fn sync_hooks(git: &Git, project: &Project, loaded: &Loaded) -> Result<()> {
     }
     let hooks = hooks_dir(git, project)?;
     for event in HOOKS {
-        let want = sync::concerned(loaded, &BTreeSet::from([Trigger::Git(event)])) != Layers::default();
+        let fired = BTreeSet::from([Trigger::Git(event)]);
+        let want = [Flow::Pull, Flow::Push].map(|flow| sync::chosen(loaded, Some(&fired), &Via::All, flow));
+        let want = want.iter().any(|layers| !layers.is_empty());
         let command = command(event)?;
         if git.has_config_hooks() && event != GitEvent::Merge {
             sync_config_hook(git, project, event, want.then_some(&command))?;

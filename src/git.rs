@@ -3,9 +3,9 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -19,8 +19,21 @@ pub const OURS: &str = "edited here";
 const OLDEST: (u32, u32) = (2, 27);
 const CONFIG_HOOKS: (u32, u32) = (2, 54);
 const NO_LAZY_FETCH: (u32, u32) = (2, 45);
+const PROMISOR_PACKS: (u32, u32) = (2, 29);
 /// Git reports progress every second. A connection that says nothing for this long is dead.
 const SILENCE: Duration = Duration::from_mins(1);
+
+/// A remote that stopped answering. It would keep whoever asks again waiting for just as long.
+#[derive(Debug)]
+pub struct Silence(String);
+
+impl std::fmt::Display for Silence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Silence {}
 
 /// Set when folay is to end.
 pub static IS_ENDING: AtomicBool = AtomicBool::new(false);
@@ -81,9 +94,19 @@ impl Git {
         Ok(Self { unattended: true, ..Self::find()? })
     }
 
+    /// The same git for work beside others, where nobody can tell whom a question comes from.
+    pub fn without_questions(&self) -> Arc<Self> {
+        Arc::new(Self { version: self.version, local_env: self.local_env.clone(), unattended: true })
+    }
+
     /// The variable that keeps a partial clone from fetching what it lacks whenever something reads it.
     pub fn offline(&self) -> (&'static str, &'static str) {
         if self.version >= NO_LAZY_FETCH { ("GIT_NO_LAZY_FETCH", "1") } else { ("GIT_ALLOW_PROTOCOL", "none") }
+    }
+
+    /// Whether two fetches can bring the same pack into a partial clone. An older git ends with a crash.
+    pub fn can_fetch_at_once(&self) -> bool {
+        self.version >= PROMISOR_PACKS
     }
 
     /// Whether this git supports `[hook.<name>]` in config (git 2.54+).
@@ -164,8 +187,11 @@ impl Git {
             command.args(["-c", "fetch.unpackLimit=1"]);
         }
         command.args(args);
-        command.envs([("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", ""), ("SSH_ASKPASS_REQUIRE", "never")]);
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // At a terminal ssh would ask there, and be stopped for it.
+        command.envs([("SSH_ASKPASS_REQUIRE", "force"), ("SSH_ASKPASS", "false")]);
+        command.envs(self.quiet_ssh(repo)?.map(|ssh| ("GIT_SSH_COMMAND", ssh)));
+        command.envs([("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", "")]);
         // The programs git starts for a connection have to end with it.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -198,12 +224,28 @@ impl Git {
                     if last.elapsed() < SILENCE && !(only_asks && IS_ENDING.load(Ordering::Relaxed)) => {}
                 Err(RecvTimeoutError::Timeout) => {
                     stop(&mut child)?;
-                    bail!("git {}: no answer for {} s", args.join(" "), last.elapsed().as_secs());
+                    let silence = format!("git {}: no answer for {} s", args.join(" "), last.elapsed().as_secs());
+                    return Err(Silence(silence).into());
                 }
             }
         }
         let [stdout, stderr] = printed;
         Ok(Output { status: child.wait()?, stdout, stderr: without_progress(&stderr) })
+    }
+
+    /// The user's ssh, told to ask nobody. It then makes no failed login either. Another program may not know the option.
+    fn quiet_ssh(&self, repo: &Repo) -> Result<Option<String>> {
+        let variable = |name: &str| repo.env.get(name).cloned().or_else(|| std::env::var(name).ok());
+        let own = match variable("GIT_SSH_COMMAND") {
+            Some(own) => Some(own),
+            None => self.ask(repo, &["config", "--get", "core.sshCommand"])?,
+        };
+        if own.is_none() && variable("GIT_SSH").is_some() {
+            return Ok(None);
+        }
+        let own = own.unwrap_or_else(|| "ssh".to_owned());
+        let program = own.split_whitespace().next().and_then(|word| Path::new(word).file_name()?.to_str());
+        Ok(matches!(program, Some("ssh" | "ssh.exe")).then(|| format!("{own} -o BatchMode=yes")))
     }
 
     /// `ours` with the changes from `base` to `theirs`, in the text and in the executable bit. `side` decides about lines

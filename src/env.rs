@@ -8,12 +8,13 @@ use clap::ValueEnum;
 use serde_json::{Value, json};
 
 use crate::cli::{Cli, ComposeAction};
-use crate::config::LayerName;
+use crate::config::{Flow, LayerName};
 use crate::files::Content;
 use crate::path::RelPath;
 use crate::plan::{Entry, Generator, TemplateSource};
 use crate::session::Session;
 use crate::source::command;
+use crate::sync::Via;
 use crate::template::{self, Engine};
 
 /// Output formats of `folay env`.
@@ -246,7 +247,8 @@ fn compose_up(cli: &Cli, raw: bool, pull: bool) -> Result<()> {
     let mut session = Session::open(cli)?;
     session.quiet = true;
     if pull {
-        session.pull(&[], crate::source::PullMode::Manual)?;
+        let chosen = session.select(&[], &Via::All, Flow::Pull)?;
+        session.pull(&chosen, true, crate::source::PullMode::Manual)?;
         session.settle()?;
         let troubles = session.troubles();
         if !troubles.is_empty() {

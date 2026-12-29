@@ -1,6 +1,6 @@
 [package]
 name = "folay"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "Place files from other sources into a project without its git seeing them"
 repository = "https://github.com/RobbyV2/folay"

@@ -3,6 +3,7 @@ use std::fmt;
 
 use serde::Serialize;
 
+use crate::commands::commits;
 use crate::config::{LayerName, Place};
 use crate::path::RelPath;
 
@@ -36,6 +37,39 @@ pub struct LayerStatus {
     /// What the last pull and the last push failed on, and a merge that waits for the user.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<String>,
+    /// Each remote, if the layer has more than one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remotes: Vec<RemoteStatus>,
+}
+
+/// How a remote compares to what is here, as far as it could be asked.
+#[derive(Serialize)]
+pub struct RemoteStatus {
+    pub name: String,
+    pub from: Option<String>,
+    pub is_fallback: bool,
+    /// How many commits it has that are missing here. `None` if it was not asked yet or is empty.
+    pub ahead: Option<usize>,
+    /// How many it lacks.
+    pub behind: Option<usize>,
+    /// In seconds since 1970.
+    pub unreachable_since: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
+}
+
+impl fmt::Display for RemoteStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.name)?;
+        match (self.ahead, self.behind) {
+            (Some(0), Some(0)) => f.write_str("equal")?,
+            (Some(0), Some(behind)) => write!(f, "{} behind", commits(behind))?,
+            (Some(ahead), Some(0)) => write!(f, "{} ahead", commits(ahead))?,
+            (Some(ahead), Some(behind)) => write!(f, "diverged, {} ahead and {behind} behind", commits(ahead))?,
+            _ => f.write_str("no commits known yet")?,
+        }
+        if self.is_fallback { f.write_str(" (fallback)") } else { Ok(()) }
+    }
 }
 
 #[derive(Serialize)]
@@ -74,6 +108,12 @@ impl fmt::Display for Status {
             writeln!(f, "{}: {}", layer.name, layer.from.as_deref().unwrap_or_default())?;
             for problem in layer.problem.iter().chain(&layer.failed) {
                 writeln!(f, "  {}", problem.replace('\n', "\n  "))?;
+            }
+            for remote in &layer.remotes {
+                writeln!(f, "  {remote}")?;
+                for problem in &remote.failed {
+                    writeln!(f, "    {}", problem.replace('\n', "\n    "))?;
+                }
             }
         }
         if self.unwatched {

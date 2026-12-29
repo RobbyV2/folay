@@ -3,13 +3,14 @@ use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use similar::TextDiff;
 
 use crate::cli::CloneArgs;
-use crate::config::{self, Conflict, LayerName, Location, Refused, Rule};
+use crate::config::{self, Conflict, Flow, LayerName, Location, Refused, RemoteKey, RemoteName, Rule, When};
 use crate::edits::{Joined, clash_text, is_marked};
 use crate::files::{self, Content, Files, Newer};
 use crate::git::Repo;
@@ -17,9 +18,10 @@ use crate::path::{Pattern, RelPath};
 use crate::plan::{CONFIG, Entry, Generator, Root};
 use crate::session::Session;
 use crate::source::{
-    self, ConflictRules, History, HistoryLock, Kind, PullMode, Pushed, Remote, Step, Waits, Way, command,
+    self, Answered, ConflictRules, History, HistoryLock, Kind, PullMode, Pushed, Remote, Step, Waits, Way, command,
 };
-use crate::state::{Base, Edit, Edited, OverrideBase, Placed};
+use crate::state::{Base, Edit, Edited, Failure, OverrideBase, Placed};
+use crate::sync::{self, Chosen, Remotes, Via};
 use crate::template::Engine;
 
 const ATTEMPTS: usize = 5;
@@ -29,6 +31,21 @@ struct Removal {
     ordinary: bool,
     content: Option<Content>,
 }
+
+/// Commits that were not merged, since both sides changed these paths of the layer.
+#[derive(Debug)]
+struct Clash {
+    paths: BTreeSet<RelPath>,
+    text: String,
+}
+
+impl std::fmt::Display for Clash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Clash {}
 
 impl Session {
     /// Changes settings and puts them into effect. If a layer cannot be used with them, the previous settings stay.
@@ -132,6 +149,15 @@ impl Session {
                 definition.push((format!("layer.{name}.{key}"), config::quoted_value(value)));
             }
         }
+        for text in &args.remote {
+            let (remote, address) = text.split_once('=').map_or((text.as_str(), None), |(name, at)| (name, Some(at)));
+            let key = format!("layer.{name}.remotes.{}", RemoteName::parse(remote)?.as_str());
+            definition.push(match address {
+                None => (key, "{}".to_owned()),
+                Some(url) if source::is_url(url) => (format!("{key}.from"), config::quoted_value(url)),
+                Some(path) => (format!("{key}.from"), config::quoted_value(&files::portable(folder, path)?)),
+            });
+        }
         // A layer on top is the user's, and what is below it may be shared with others who have no use for it.
         let named = if args.top && args.to.is_none() { Some("local") } else { args.to.as_deref() };
         let to = self.location(named)?;
@@ -156,9 +182,12 @@ impl Session {
         }
         let settings: Vec<_> = definition.iter().map(|(key, value)| (key.as_str(), Some(value.as_str()))).collect();
         self.change_settings(&to, &settings, Some(&name))?;
-        // A new private clone fetched while opening. A checkout the user already has may be behind.
-        if self.layer(&name)?.source.history().is_some_and(|h| h.owned_path().is_none()) {
-            self.pull(&[name], PullMode::Manual)?;
+        // A new private clone fetched while opening. A checkout the user already has may be behind, and so may a remote.
+        let is_known = |history: &History| history.owned_path().is_some() && args.remote.is_empty();
+        if self.layer(&name)?.source.history().is_some_and(|history| !is_known(history)) {
+            let mut chosen = self.select(&[], &Via::All, Flow::Pull)?;
+            chosen.retain(|other, _| *other == name);
+            self.pull(&chosen, false, PullMode::Manual)?;
         }
         Ok(())
     }
@@ -659,51 +688,147 @@ impl Session {
         loaded
     }
 
+    /// What a command is for: the named layers or all of them, each with the remotes that its settings allow or with one.
+    pub fn select(&self, only: &[LayerName], via: &Via, flow: Flow) -> Result<Chosen> {
+        for name in only {
+            self.layer(name)?;
+        }
+        let mut chosen = sync::chosen(&self.config, None, &Via::All, flow);
+        chosen.retain(|name, _| only.is_empty() || only.contains(name));
+        for name in only {
+            ensure!(chosen.contains_key(name), "{name}: `{flow} = false` in its settings keeps it from that");
+        }
+        let Via::One(wanted) = via else { return Ok(chosen) };
+        for (name, remotes) in &mut chosen {
+            let own = self.layer(name)?.source.history().map_or(Ok(Default::default()), History::own)?;
+            let is_it =
+                own.iter().find(|own| own.key == *wanted).or_else(|| own.iter().find(|own| own.is_called(wanted)));
+            let key = is_it.map_or(wanted, |own| &own.key);
+            let may_go = remotes.first.contains(key) || remotes.fallback.contains(key);
+            *remotes = Remotes { first: may_go.then(|| key.clone()).into_iter().collect(), ..Remotes::default() };
+        }
+        chosen.retain(|_, remotes| !remotes.first.is_empty());
+        if let Some(name) = wanted {
+            ensure!(!chosen.is_empty(), "no layer has a remote to {}", flow.with(name.as_str()));
+        }
+        Ok(chosen)
+    }
+
+    /// The remotes that a layer has, of those that were chosen.
+    fn among(&self, name: &LayerName, keys: &BTreeSet<RemoteKey>, flow: Flow) -> Result<Vec<Remote>> {
+        let Some(history) = self.layer(name)?.source.history() else { return Ok(Vec::new()) };
+        let own = history.own()?.iter().filter(|own| keys.contains(&own.key)).map(|own| Remote::Own(own.key.clone()));
+        let is_fork = flow == Flow::Pull && history.upstream_fork.is_some() && keys.contains(&None);
+        Ok(own.chain(is_fork.then_some(Remote::Upstream)).collect())
+    }
+
+    /// Whether a remote that is no fallback could be reached the last time.
+    fn is_served(&self, name: &LayerName, flow: Flow) -> Result<bool> {
+        let (Some(history), Some(layer)) = (self.layer(name)?.source.history(), self.config.config.layer.get(name))
+        else {
+            return Ok(true);
+        };
+        Ok(history.own()?.iter().any(|own| {
+            let is_out = |failure: &Failure| {
+                let is_down = failure.is_silent || flow == Flow::Push;
+                is_down && failure.flow == flow && failure.remote == Remote::Own(own.key.clone())
+            };
+            !layer.is_fallback(&own.key)
+                && *layer.when(&own.key, flow) != When::Never
+                && !self.failures(name).any(is_out)
+        }))
+    }
+
     /// The project folder is put in order first, since layers in place merge right there.
-    pub fn pull(&mut self, only: &[LayerName], mode: PullMode) -> Result<()> {
-        let layers = self.chosen(only)?;
+    pub fn pull(&mut self, chosen: &Chosen, is_all: bool, mode: PullMode) -> Result<()> {
         if self.is_dry() {
-            self.regenerate = only.is_empty();
-            for name in layers {
-                announce(&name, "newer versions of", &self.layer(&name)?.incoming()?);
+            self.regenerate = is_all;
+            for name in self.config.order.clone() {
+                let Some(remotes) = chosen.get(&name) else { continue };
+                let from = self.among(&name, &remotes.first, Flow::Pull)?;
+                let Some(history) = self.layer(&name)?.source.history() else { continue };
+                let (paths, answers) = history.incoming(&from)?;
+                announce(&name, "newer versions of", &paths);
+                for (remote, answer) in answers {
+                    self.note(&name, Flow::Pull, &remote, answer, true);
+                }
             }
             return Ok(());
         }
         self.settle_layers_only()?;
-        self.regenerate = only.is_empty();
+        self.regenerate = is_all;
         // Placing files can have ended a problem.
         self.is_stale = !std::mem::take(&mut self.problems).is_empty();
         self.blocked.clear();
-        for name in layers {
+        for name in self.config.order.clone() {
+            let Some(remotes) = chosen.get(&name) else { continue };
             let _layer_lock = self.lock_layer(&name)?;
-            let mut answer = Ok(());
-            for from in Remote::ALL {
-                answer = answer.and(match self.asked.get(&(name.clone(), from)) {
-                    Some(answer) => answer.clone().map_err(anyhow::Error::msg),
-                    None => self.fetch(&name, from),
-                });
+            self.pull_from(&name, self.among(&name, &remotes.first, Flow::Pull)?, mode)?;
+            if !remotes.fallback.is_empty() && !self.is_served(&name, Flow::Pull)? {
+                self.pull_from(&name, self.among(&name, &remotes.fallback, Flow::Pull)?, mode)?;
             }
-            // Without an answer there can still be news in a checkout that others use too.
-            let updated = self.update(&name, mode);
-            self.note(&name, "pull", answer.and(updated));
         }
         self.load_without_auto_accept()?;
         self.merge_overrides()?;
         self.state.store()
     }
 
-    fn note(&mut self, name: &LayerName, what: &str, result: Result<()>) {
-        let failed = self.state.failed.entry(name.clone()).or_default();
-        failed.remove(what);
-        if let Err(error) = result {
-            let text = format!("{error:#}");
-            // Whether a merge still waits is for its repository to say.
-            if !error.is::<Waits>() {
-                failed.insert(what.to_owned(), text.clone());
-            }
-            self.problems.insert(name.to_string(), text);
+    fn pull_from(&mut self, name: &LayerName, remotes: Vec<Remote>, mode: PullMode) -> Result<()> {
+        let mut answers = self.answers(name, remotes)?;
+        if answers.is_empty() {
+            answers.push((Remote::Own(None), Ok(())));
         }
-        self.state.failed.retain(|_, failed| !failed.is_empty());
+        let (mut is_ready, mut is_whole) = (false, true);
+        for (remote, answer) in answers {
+            // Without an answer there can still be news in a checkout that others use too.
+            let ready = if is_ready { Ok(()) } else { self.ready(name, mode) };
+            let news = ready.and_then(|()| self.bring_in(name, &remote, mode));
+            // What the last one left can be a merge that waits for the user.
+            is_ready = news.is_ok();
+            is_whole &= is_ready;
+            let is_silent = answer.is_err();
+            self.note(name, Flow::Pull, &remote, answer.and(news), is_silent);
+        }
+        if is_whole
+            && self.layer(name)?.repository().is_some()
+            && let Err(error) = self.hand_over(name)
+        {
+            self.problems.insert(name.to_string(), format!("{error:#}"));
+        }
+        Ok(())
+    }
+
+    /// What remotes said before the session began, or say now.
+    fn answers(&mut self, name: &LayerName, remotes: Vec<Remote>) -> Result<Answered> {
+        let (mut answers, mut open) = (Answered::new(), Vec::new());
+        for remote in remotes {
+            match self.asked.get(&(name.clone(), remote.clone())) {
+                Some([answer, _]) => answers.push((remote, answer.clone().map_err(anyhow::Error::msg))),
+                None => open.push(remote),
+            }
+        }
+        let source = self.layer(name)?.source.clone();
+        if let Some(history) = source.history().filter(|_| !open.is_empty()) {
+            answers.extend(self.apart(|| Ok(history.fetch_all(&open)))?);
+        }
+        Ok(answers)
+    }
+
+    fn note(&mut self, name: &LayerName, flow: Flow, remote: &Remote, result: Result<()>, is_silent: bool) {
+        let before = self.state.recovered(name, flow, remote);
+        let Err(error) = result else { return };
+        let reason = format!("{error:#}");
+        // Whether a merge still waits is for its repository to say, whichever remote it is with.
+        if error.is::<Waits>() {
+            self.problems.insert(name.to_string(), reason);
+            return;
+        }
+        let since = before.map_or_else(SystemTime::now, |before| before.since);
+        let clashes = error.downcast_ref::<Clash>().map_or_default(|clash| clash.paths.clone());
+        let failure = Failure { flow, remote: remote.clone(), since, reason: reason.clone(), is_silent, clashes };
+        self.state.failing.entry(name.clone()).or_default().push(failure);
+        let whom = remote.name().map_or_else(|| name.to_string(), |remote| format!("{name}, {}", flow.with(remote)));
+        self.problems.insert(whom, reason);
     }
 
     fn lock_layer(&mut self, name: &LayerName) -> Result<Option<HistoryLock>> {
@@ -713,11 +838,6 @@ impl Session {
             Some(lock) => Ok(Some(lock)),
             None => self.apart(|| history.lock()).map(Some),
         }
-    }
-
-    fn fetch(&mut self, name: &LayerName, from: Remote) -> Result<()> {
-        let source = self.layer(name)?.source.clone();
-        source.history().map_or(Ok(()), |history| self.apart(|| history.fetch(from)))
     }
 
     /// Carries out the step that was begun, if one was.
@@ -739,49 +859,83 @@ impl Session {
         Ok(())
     }
 
-    /// Brings a layer up to what its remotes had when they were asked. Git merges commits, and the edits that are in
-    /// their way are merged afterwards, each by itself.
-    fn update(&mut self, name: &LayerName, mode: PullMode) -> Result<()> {
+    fn ready(&mut self, name: &LayerName, mode: PullMode) -> Result<()> {
         self.finish(name, mode)?;
         if let Some(history) = self.layer(name)?.source.history() {
             history.ensure_no_merge()?;
         }
-        self.reconcile(name, mode)?;
-        for from in Remote::ALL {
-            let source = self.layer(name)?.source.clone();
-            let Some(history) = source.history() else { return Ok(()) };
-            let per_path = self.path_conflicts_for(name);
-            let rules = ConflictRules { default: self.layer(name)?.conflict, per_path: &per_path };
-            for left in (0..ATTEMPTS).rev() {
-                let Some(commit) = history.arrived(from)? else { break };
-                ensure!(left > 0, "somebody else keeps moving its branch, try again");
-                match history.way(&commit, from, rules, mode)? {
-                    Way::Ahead(step) => {
-                        history.begin(&step)?;
-                        self.finish(name, mode)?;
+        self.reconcile(name, mode)
+    }
+
+    /// Brings a layer up to what a remote had when it was asked. Git merges commits, and the edits that are in their way
+    /// are merged afterwards, each by itself.
+    fn bring_in(&mut self, name: &LayerName, from: &Remote, mode: PullMode) -> Result<()> {
+        let source = self.layer(name)?.source.clone();
+        let Some(history) = source.history() else { return Ok(()) };
+        let per_path = self.path_conflicts_for(name);
+        for left in (0..ATTEMPTS).rev() {
+            let Some(commit) = history.arrived(from)? else { break };
+            ensure!(left > 0, "somebody else keeps moving its branch, try again");
+            ensure!(
+                !matches!(from, Remote::Own(Some(_))) || !history.is_stranger(&commit)?,
+                "it has a history of its own, and folay leaves it alone. If the two belong together, join them once with: \
+                 folay git -l {name} merge --allow-unrelated-histories {commit:.12}"
+            );
+            // Where edits go to another layer, one here would never end.
+            let may_hold = |path: &RelPath| match self.plan.entries.get(path).and_then(Entry::layers) {
+                _ if path.as_str() == CONFIG => true,
+                Some((_, edits)) => edits == name,
+                None => self.plan.target(path) == Some(name) && !self.plan.left.contains(path),
+            };
+            let default = self.layer(name)?.conflict;
+            let rules = ConflictRules { default, per_path: &per_path, may_hold: &may_hold };
+            match history.way(&commit, from, rules, mode)? {
+                Way::Ahead(step, held) => {
+                    for (path, before, version) in held {
+                        self.hold_version(name, &path, before, version)?;
                     }
-                    Way::InFiles(unsettled) => {
-                        self.lift(name, history, |_| true)?;
-                        history.merge(&unsettled, from, &self.edited_paths(name)?)?;
-                        (self.has_news, self.is_stale) = (true, true);
-                        self.follow(name, mode, Some(&BTreeMap::new()))?;
-                    }
-                    Way::Clash(paths) => {
-                        let names: Vec<_> = paths.iter().map(RelPath::as_str).collect();
-                        let names = names.join(", ");
-                        self.state
-                            .auto_clashes
-                            .insert(name.clone(), paths.iter().filter_map(|p| history.within(p)).collect());
-                        bail!("commits on both sides changed {names}. Merge them with: folay pull {name}");
-                    }
+                    history.begin(&step)?;
+                    self.finish(name, mode)?;
+                }
+                Way::InFiles(unsettled) => {
+                    self.lift(name, history, |_| true)?;
+                    history.merge(&unsettled, from, &self.edited_paths(name)?)?;
+                    (self.has_news, self.is_stale) = (true, true);
+                    self.follow(name, mode, Some(&BTreeMap::new()))?;
+                }
+                Way::Clash(paths) => {
+                    let names = paths.iter().map(RelPath::as_str).collect::<Vec<_>>().join(", ");
+                    let text = format!("commits on both sides changed {names}. Merge them with: folay pull {name}");
+                    return Err(Clash { paths: paths.iter().filter_map(|p| history.within(p)).collect(), text }.into());
                 }
             }
         }
-        self.state.auto_clashes.remove(name);
-        if self.layer(name)?.repository().is_some() {
-            self.hand_over(name)?;
-        }
         Ok(())
+    }
+
+    /// Two remotes changed the same lines, and the version of one gave way. It waits here as an edit does.
+    fn hold_version(
+        &mut self,
+        name: &LayerName,
+        path: &RelPath,
+        before: Option<Content>,
+        version: Content,
+    ) -> Result<()> {
+        let holder = self.holder(name)?.clone();
+        // A run that was cut short has it already.
+        if self.state.edited(&holder, path)? == Some(Edited::Changed(version.clone())) {
+            return Ok(());
+        }
+        // An edit of settings would be in effect without a review.
+        if path.as_str() == CONFIG {
+            let kept = self.state.set_aside(&holder, path, &version)?;
+            let kept = self.files.relative(&kept).display().to_string();
+            let problem = format!("two remotes of {name} have settings that do not go together. One is kept in {kept}");
+            self.problems.insert(path.to_string(), problem);
+        } else {
+            self.hold(name, path, Some(version), before)?;
+        }
+        self.state.store()
     }
 
     fn edited_paths(&self, name: &LayerName) -> Result<BTreeSet<RelPath>> {
@@ -792,7 +946,8 @@ impl Session {
     /// they are. They are never away, and a run that is cut short only has to merge the same once more.
     fn advance(&mut self, name: &LayerName, history: &History, step: &Step) -> Result<Result<()>> {
         // What was there before the first version of a fork is an edit of that version.
-        let starts = step.from.is_none() && history.arrived(Remote::Own)?.is_none();
+        let own = history.own()?.iter().map(|own| history.arrived(&Remote::Own(own.key.clone())));
+        let starts = step.from.is_none() && own.collect::<Result<Vec<_>>>()?.iter().all(Option::is_none);
         let mut stay = BTreeSet::new();
         if history.kind != Kind::Inplace {
             let misfits;
@@ -990,44 +1145,114 @@ impl Session {
         history.release(&paths)
     }
 
-    pub fn push(&mut self, only: &[LayerName], message: Option<&str>, mode: PullMode) -> Result<()> {
-        if only.is_empty() {
+    pub fn push(&mut self, chosen: &Chosen, is_all: bool, message: Option<&str>, mode: PullMode) -> Result<()> {
+        if is_all {
             self.push_providers()?;
         }
-        for name in self.chosen(only)? {
+        for name in self.config.order.clone() {
+            let Some(remotes) = chosen.get(&name) else { continue };
             if self.is_dry() {
-                self.reconcile(&name, mode)?;
-                let waiting = self.layer(&name)?.waiting()?;
-                for (path, leaves) in self.unsent(&name, &waiting)? {
-                    println!("{name}: would {} {path}", if leaves { "lose" } else { "get" });
-                }
+                self.preview_push(&name, &remotes.first, mode)?;
                 continue;
             }
-            let sent = match self.asked.get(&(name.clone(), Remote::Own)) {
-                // A remote that does not answer would only be waited for once more, and now with the project locked.
-                Some(Err(silence)) => Err(anyhow::Error::msg(silence.clone())),
-                _ => {
-                    let _layer_lock = self.lock_layer(&name)?;
-                    self.send(&name, message, mode)
-                }
-            };
-            self.note(&name, "push", sent);
+            let first = self.among(&name, &remotes.first, Flow::Push)?;
+            let has_none = self.layer(&name)?.source.history().map_or(Ok(true), |h| h.own().map(<[_]>::is_empty))?;
+            if has_none {
+                let _layer_lock = self.lock_layer(&name)?;
+                let sent = self.send(&name, Vec::new(), message, mode).map(drop);
+                self.note(&name, Flow::Push, &Remote::Own(None), sent, false);
+                continue;
+            }
+            self.push_to(&name, first, &remotes.beside, message, mode)?;
+            if !remotes.fallback.is_empty() && !self.is_served(&name, Flow::Push)? {
+                let fallback = self.among(&name, &remotes.fallback, Flow::Push)?;
+                self.push_to(&name, fallback, &BTreeSet::new(), message, mode)?;
+            }
         }
         self.load_without_auto_accept()
     }
 
-    /// Another device can push at any time. Each attempt starts from what the remote has by then.
-    fn send(&mut self, name: &LayerName, message: Option<&str>, mode: PullMode) -> Result<()> {
+    fn push_to(
+        &mut self,
+        name: &LayerName,
+        remotes: Vec<Remote>,
+        beside: &BTreeSet<RemoteKey>,
+        message: Option<&str>,
+        mode: PullMode,
+    ) -> Result<()> {
+        let mut to = Vec::new();
+        for remote in remotes {
+            match self.asked.get(&(name.clone(), remote.clone())) {
+                // A remote that does not answer would only be waited for once more, and now with the project locked.
+                Some([answer @ Err(reason), _] | [answer, Err(reason)]) => {
+                    let (reason, is_silent) = (anyhow::Error::msg(reason.clone()), answer.is_err());
+                    self.note(name, Flow::Push, &remote, Err(reason), is_silent);
+                }
+                _ => to.push(remote),
+            }
+        }
+        let Some(first) = to.first().cloned() else { return Ok(()) };
+        let _layer_lock = self.lock_layer(name)?;
+        let source = self.layer(name)?.source.clone();
+        let beside = source.history().map_or(Ok(Vec::new()), |history| history.level(beside))?;
+        to.extend(beside.iter().cloned());
+        match self.send(name, to, message, mode) {
+            Ok(answers) => {
+                // What went wrong with another one is for its own round to tell.
+                for (remote, answer) in answers.into_iter().filter(|(remote, _)| !beside.contains(remote)) {
+                    self.note(name, Flow::Push, &remote, answer, false);
+                }
+            }
+            Err(error) => self.note(name, Flow::Push, &first, Err(error), false),
+        }
+        Ok(())
+    }
+
+    fn preview_push(&mut self, name: &LayerName, to: &BTreeSet<RemoteKey>, mode: PullMode) -> Result<()> {
+        self.reconcile(name, mode)?;
+        let waiting = self.layer(name)?.waiting()?;
+        for (path, leaves) in self.unsent(name, &waiting)? {
+            println!("{name}: would {} {path}", if leaves { "lose" } else { "get" });
+        }
+        let Some(history) = self.layer(name)?.source.history() else { return Ok(()) };
+        if history.own()?.len() > 1 {
+            for (own, counts) in history.distances()?.into_iter().filter(|(own, _)| to.contains(&own.key)) {
+                match counts {
+                    Some([_, 0]) => {}
+                    Some([_, count]) => println!("{name}: {} would get {}", own.name(), commits(count)),
+                    None => println!("{name}: {} would get the whole history", own.name()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Another device can push at any time. Each attempt starts from what the remotes have by then. One that fails does
+    /// not keep the edits from the others.
+    fn send(
+        &mut self,
+        name: &LayerName,
+        mut to: Vec<Remote>,
+        message: Option<&str>,
+        mode: PullMode,
+    ) -> Result<Answered> {
         self.finish(name, mode)?;
+        let mut failed = Answered::new();
         let mut chosen: Option<BTreeSet<RelPath>> = None;
-        for _ in 0..ATTEMPTS {
+        let mut refusals = BTreeMap::<Remote, usize>::new();
+        loop {
             self.reconcile(name, mode)?;
             self.withhold_metadata(name)?;
             let edits = self.edits_of(name)?.into_iter().map(|(path, _)| path);
             let paths: Vec<RelPath> = edits.chain(self.layer(name)?.waiting()?).collect();
-            let merging = self.layer(name)?.source.history().map(History::in_merge_or_rebase).transpose()?;
-            if paths.is_empty() && merging != Some(true) {
-                return Ok(());
+            let source = self.layer(name)?.source.clone();
+            let has_more = |history: &History| {
+                Ok::<_, anyhow::Error>(
+                    history.in_merge_or_rebase()? || history.own()?.len() > 1 && history.is_behind(&to)?,
+                )
+            };
+            if paths.is_empty() && !source.history().map_or(Ok(false), has_more)? {
+                break;
             }
             let trailers = self.override_trailers(name, &paths);
             let taken = self.hand_over(name)?;
@@ -1038,7 +1263,6 @@ impl Session {
                 _ => None,
             };
             let bases: BTreeMap<_, _> = edits.iter().filter_map(base).collect();
-            let source = self.layer(name)?.source.clone();
             if let (Some(paths), Some(history)) = (&chosen, source.history()) {
                 // A retry stages only what a pull merged. The other entries can differ from what is on disk.
                 let merged = paths - &history.staged()?;
@@ -1046,35 +1270,85 @@ impl Session {
                     source.stage(&edits, Some(&merged))?;
                 }
             }
-            let mut pushed = source.push(&edits, message, &trailers, &mut chosen)?;
-            if let (Pushed::Ready(last), Some(history)) = (&pushed, source.history()) {
-                pushed = self.apart(|| history.deliver(last))?;
-            }
-            match pushed {
-                Pushed::Refused | Pushed::Ready(_) => {
-                    self.fetch(name, Remote::Own)?;
-                    self.update(name, mode)?;
-                    continue;
-                }
-                Pushed::Sent => {
-                    self.state.auto_clashes.remove(name);
-                    println!("{name}: sent");
-                    if !trailers.is_empty()
-                        && let Some(bases) = self.state.override_bases.get_mut(name)
-                    {
-                        bases.retain(|path, _| !paths.contains(path));
-                    }
-                }
-                Pushed::Kept => {
+            let delivered = match (source.push(&edits, message, &trailers, &mut chosen)?, source.history()) {
+                (Pushed::Ready(last), Some(history)) => self.apart(|| history.deliver(&last, &to))?,
+                (Pushed::Kept, _) => {
                     self.is_stale = true;
                     println!("{name}: committed, there is no remote");
+                    self.follow(name, mode, Some(&bases))?;
+                    break;
                 }
-                Pushed::Nothing if taken => println!("{name}: stored"),
-                Pushed::Nothing => return Ok(()),
+                (Pushed::Refused, _) => to.iter().map(|remote| (remote.clone(), Ok(Pushed::Refused))).collect(),
+                _ => Answered::new(),
+            };
+            let (mut is_sent, mut refused) = (false, Vec::new());
+            for (remote, result) in delivered {
+                match result {
+                    Ok(Pushed::Refused) => refused.push(remote),
+                    Ok(Pushed::Sent) => {
+                        is_sent = true;
+                        self.state.recovered(name, Flow::Pull, &remote);
+                        println!("{name}: sent{}", remote.name().map_or_default(|name| format!(" to {name}")));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        to.retain(|other| *other != remote);
+                        failed.push((remote, Err(error)));
+                    }
+                }
             }
-            return self.follow(name, mode, Some(&bases));
+            if is_sent
+                && !trailers.is_empty()
+                && let Some(bases) = self.state.override_bases.get_mut(name)
+            {
+                bases.retain(|path, _| !paths.contains(path));
+            }
+            if !is_sent && taken && refused.is_empty() && failed.is_empty() {
+                println!("{name}: stored");
+            }
+            if is_sent || taken && refused.is_empty() && failed.is_empty() {
+                self.follow(name, mode, Some(&bases))?;
+            }
+            if refused.is_empty() {
+                break;
+            }
+            for remote in refused {
+                let count = refusals.entry(remote.clone()).or_default();
+                *count += 1;
+                let news = if *count < ATTEMPTS {
+                    self.catch_up(name, &remote, mode)
+                } else {
+                    Err(anyhow::anyhow!("others keep pushing to it, try again"))
+                };
+                if let Err(error) = news {
+                    to.retain(|other| *other != remote);
+                    failed.push((remote, Err(error)));
+                }
+            }
+            if to.is_empty() {
+                break;
+            }
         }
-        bail!("others keep pushing to it, try again")
+        failed.extend(to.into_iter().map(|remote| (remote, Ok(()))));
+        Ok(failed)
+    }
+
+    /// Gets the commits that a remote turned a push down for.
+    fn catch_up(&mut self, name: &LayerName, remote: &Remote, mode: PullMode) -> Result<()> {
+        let source = self.layer(name)?.source.clone();
+        let history = source.history().context("only a git layer has remotes")?;
+        let remotes = std::slice::from_ref(remote);
+        self.apart(|| history.fetch_all(remotes).into_iter().try_for_each(|(_, answer)| answer))?;
+        self.ready(name, mode)?;
+        if let Remote::Own(key) = remote
+            && let Some(layer) = self.config.config.layer.get(name)
+            && *layer.when(key, Flow::Pull) == When::Never
+        {
+            let has_news = history.arrived(remote)?.is_some();
+            ensure!(!has_news, "it has commits that are missing here, and `pull = false` keeps them out");
+            return Ok(());
+        }
+        self.bring_in(name, remote, mode)
     }
 
     fn path_conflicts_for(&self, name: &LayerName) -> BTreeMap<RelPath, Conflict> {
@@ -1179,14 +1453,6 @@ impl Session {
         }
     }
 
-    /// The named layers, lowest first, or all if none is named.
-    fn chosen(&self, only: &[LayerName]) -> Result<Vec<LayerName>> {
-        for name in only {
-            self.layer(name)?;
-        }
-        Ok(self.config.order.iter().filter(|name| only.is_empty() || only.contains(name)).cloned().collect())
-    }
-
     /// Runs git on a layer, with its edits in reach. Files that are not the layer's are as they were afterwards,
     /// whatever git writes there.
     pub fn git(&mut self, folder: &Path, name: Option<&str>, args: &[OsString]) -> Result<ExitStatus> {
@@ -1201,7 +1467,7 @@ impl Session {
             self.hand_over(&name)?;
         }
         let layer = self.layer(&name)?;
-        let (repo, inside) = layer.repository().with_context(|| format!("the layer {name} is not a git repository"))?;
+        let (_, inside) = layer.repository().with_context(|| format!("the layer {name} is not a git repository"))?;
         let own = |path: &RelPath| layer.source.supplied(path);
         let protect_worktree = inside.is_none() && git_may_touch_worktree(args);
         let mut protected: BTreeSet<RelPath> =
@@ -1219,7 +1485,7 @@ impl Session {
         }
         let history = layer.source.history().context("missing layer history")?;
         let remembered = self.files.remember(history.worktree_roots(protected))?;
-        let mut repo = repo.clone();
+        let mut repo = history.reaching(history.own()?);
         if let Some(lock) = &layer_lock {
             let mut locked: Vec<PathBuf> = std::env::var_os(crate::project::LOCKED_REPOS_ENV)
                 .map_or_else(Vec::new, |val| std::env::split_paths(&val).collect());
@@ -1374,6 +1640,10 @@ impl Session {
         let parts = parts.with_context(|| format!("{} is not inside the project", text.display()))?;
         RelPath::parse(&parts.join("/"))
     }
+}
+
+pub fn commits(count: usize) -> String {
+    format!("{count} commit{}", if count == 1 { "" } else { "s" })
 }
 
 fn announce(layer: &LayerName, what: &str, paths: &BTreeSet<RelPath>) {

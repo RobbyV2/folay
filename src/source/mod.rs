@@ -12,19 +12,20 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::access::Access;
-use crate::config::{Conflict, Layer, LayerName, Loaded, Place};
+use crate::config::{self, Conflict, Flow, Layer, LayerName, Loaded, Place, RemoteKey};
 use crate::files::{Content, Files, Hash};
 use crate::git::{Git, Repo};
 use crate::path::RelPath;
 use crate::plan::Link;
 use crate::project::Project;
 use crate::state::{Edited, Holder};
+use crate::sync::Chosen;
 use crate::template::Engine;
 use folder::Folder;
-use history::{AsideTarget, Origin};
 pub use history::{
-    ConflictRules, History, HistoryLock, Kind, PullMode, Pushed, Remote, Step, UpstreamFork, Waits, Way,
+    Answered, ConflictRules, History, HistoryLock, Kind, PullMode, Pushed, Remote, Step, UpstreamFork, Waits, Way,
 };
+use history::{AsideTarget, Origin};
 use inplace::Inplace;
 use tree::Tree;
 
@@ -190,11 +191,6 @@ impl Opened {
         self.source.history().map_or(Ok(BTreeSet::new()), History::clashes)
     }
 
-    /// Paths with newer versions where the source comes from.
-    pub fn incoming(&self) -> Result<BTreeSet<RelPath>> {
-        self.source.history().map_or(Ok(BTreeSet::new()), History::incoming)
-    }
-
     /// Paths of which others have a version.
     pub fn published(&self) -> Result<BTreeSet<RelPath>> {
         self.source.history().map_or_else(|| Ok(self.files.clone()), History::published)
@@ -241,21 +237,32 @@ pub fn open(
         };
         Ok(Repo { work_tree, git_dir, config: render(&layer.git)?, env: render(&layer.env)? })
     };
+    let remotes = remotes(project, engine, layer)?;
     let data = project.layer(name);
     let aside = AsideTarget { own: project.own.clone(), root: project.root.clone(), layer: name.as_str().to_owned() };
 
     let path = if is_url(&from) { None } else { Some(crate::files::expand_tilde(&project.root, &from)?) };
+    // Only git layers have remotes, and one that has a clone of this path can go on with the others.
+    let is_away = |path: &Path| !layer.remotes.is_empty() && !path.exists();
+    if let Some(path) = path.as_deref().filter(|path| is_away(path)) {
+        let config = [".git/config", "config"].map(|name| data.join(name)).into_iter().find(|file| file.is_file());
+        let config = config.map(|file| file.display().to_string());
+        let ask = |file: &String| git.ask(&project.repo(), &["config", "--file", file, "--get", "folay.address"]);
+        let address = config.as_ref().map(ask).transpose()?.flatten();
+        ensure!(address.is_some_and(|address| Path::new(&address) == path), "{} is not there", path.display());
+    }
     let source: Arc<dyn Source> = match path {
         Some(path) if path.join(".git").try_exists()? => {
             ensure!(at.is_none(), "it is a checkout you have, and `ref` cannot choose its branch");
             let repo = repo(path, None)?;
-            let tree = Tree::new(git.clone(), repo, dir, None, upstream_fork, aside);
+            let tree = Tree::new(git.clone(), repo, dir, None, upstream_fork, remotes, aside);
             location.push('\n');
             location.push_str(&tree.branch()?);
             Arc::new(tree)
         }
-        Some(path) if !path.join("objects").is_dir() || !path.join("HEAD").is_file() => {
+        Some(path) if !is_away(&path) && (!path.join("objects").is_dir() || !path.join("HEAD").is_file()) => {
             ensure!(upstream_fork.is_none(), "`upstream` applies only to git layers");
+            ensure!(layer.remotes.is_empty(), "`remotes` applies only to git layers");
             Arc::new(Folder::new(path, dir.as_ref()))
         }
         path => {
@@ -267,10 +274,11 @@ pub fn open(
                     repo(project.root.clone(), Some(data))?,
                     origin,
                     upstream_fork,
+                    remotes,
                     aside,
                 ))
             } else {
-                Arc::new(Tree::new(git.clone(), repo(data, None)?, dir, Some(origin), upstream_fork, aside))
+                Arc::new(Tree::new(git.clone(), repo(data, None)?, dir, Some(origin), upstream_fork, remotes, aside))
             }
         }
     };
@@ -289,8 +297,8 @@ pub fn open(
     Ok(Opened::new(Holder::new(name, &location), layer, source, place))
 }
 
-/// Whether each remote of a layer answered, and what went wrong if it did not.
-pub type Answers = BTreeMap<(LayerName, Remote), Result<(), String>>;
+/// How it went to ask a remote of a layer, and to send it what others have.
+pub type Answers = BTreeMap<(LayerName, Remote), [Result<(), String>; 2]>;
 
 /// Asks the remotes of these layers, all at the same time, before a session needs the answers. A layer without a
 /// repository yet, or with a place that only a session can work out, is left to the session.
@@ -298,37 +306,76 @@ pub fn ask(
     git: &Arc<Git>,
     project: &Project,
     config: &Loaded,
-    names: &BTreeSet<LayerName>,
+    pull: &Chosen,
+    push: &Chosen,
     since: SystemTime,
 ) -> Result<Answers> {
     let engine = Engine::new(&project.names(git)?, &config.config.env);
     let layers = &config.config.layer;
+    let names: BTreeSet<_> = pull.keys().chain(push.keys()).collect();
     let opened: Vec<_> = names
-        .iter()
+        .into_iter()
         .filter_map(|name| Some((name, open(git, project, &engine, layers, name, layers.get(name)?, true).ok()?)))
         .filter(|(_, layer)| {
             layer.source.history().is_some_and(|history| history.data("HEAD").is_ok_and(|p| p.exists()))
         })
         .collect();
     std::thread::scope(|scope| {
-        let asked: Vec<_> = opened
-            .iter()
-            .map(|(name, layer)| {
-                let ask = || layer.source.history().map_or(Ok([Ok(()), Ok(())]), |history| history.fetch_since(since));
-                (*name, scope.spawn(ask))
-            })
-            .collect();
-        let text = |error: anyhow::Error| format!("{error:#}");
-        let mut answers = Answers::new();
-        for (name, thread) in asked {
-            let each = match thread.join().unwrap_or_else(|_| bail!("asking failed")).map_err(text) {
-                Ok(each) => each.map(|answer| answer.map_err(text)),
-                Err(error) => [Err(error.clone()), Err(error)],
-            };
-            answers.extend(Remote::ALL.map(|from| (name.clone(), from)).into_iter().zip(each));
+        let mut asked = Vec::new();
+        for (name, layer) in &opened {
+            let Some(history) = layer.source.history() else { continue };
+            let beside = push.get(*name).map(|remotes| &remotes.beside);
+            let [pull, push] = [pull, push].map(|chosen| chosen.get(*name).map(|remotes| &remotes.first));
+            for key in pull.into_iter().chain(push).flatten().collect::<BTreeSet<_>>() {
+                let forward = push.is_some_and(|push| push.contains(key));
+                let fork = (key.is_none() && history.upstream_fork.is_some()).then_some(Remote::Upstream);
+                for from in std::iter::once(Remote::Own(key.clone())).chain(fork) {
+                    let ask = {
+                        let from = from.clone();
+                        move || {
+                            let answer = history.ask_since(since, &from, forward)?;
+                            beside.map_or(Ok(()), |beside| history.wait_for(beside))?;
+                            Ok(answer)
+                        }
+                    };
+                    asked.push((((*name).clone(), from), scope.spawn(ask)));
+                }
+            }
         }
-        Ok(answers)
+        let text = |error: anyhow::Error| format!("{error:#}");
+        let answer = |thread: std::thread::ScopedJoinHandle<'_, Result<[Result<()>; 2]>>| match thread
+            .join()
+            .unwrap_or_else(|_| bail!("asking failed"))
+            .map_err(text)
+        {
+            Ok(each) => each.map(|answer| answer.map_err(text)),
+            Err(error) => [Err(error.clone()), Err(error)],
+        };
+        Ok(asked.into_iter().map(|(whom, thread)| (whom, answer(thread))).collect())
     })
+}
+
+/// The remotes of a layer with their templates filled in, and with what they have from the layer.
+fn remotes(project: &Project, engine: &Engine, layer: &Layer) -> Result<BTreeMap<RemoteKey, config::Remote>> {
+    let fill = |key: RemoteKey| {
+        let own = key.as_ref().and_then(|name| layer.remotes.get(name));
+        let from = own.map(|own| field(engine, own.from.as_deref())).transpose()?.flatten();
+        let when = |flow| Some(layer.when(&key, flow).clone());
+        let remote = config::Remote {
+            from: from.map(|from| address(project, from)).transpose()?,
+            r#ref: own.map(|own| field(engine, own.r#ref.as_deref())).transpose()?.flatten(),
+            pull: when(Flow::Pull),
+            push: when(Flow::Push),
+            fallback: layer.is_fallback(&key),
+        };
+        Ok((key, remote))
+    };
+    layer.remote_keys().map(fill).collect()
+}
+
+/// What git gets as an address. A path is one from the project.
+fn address(project: &Project, from: String) -> Result<String> {
+    Ok(if is_url(&from) { from } else { crate::files::expand_tilde(&project.root, &from)?.display().to_string() })
 }
 
 fn resolve_upstream(
@@ -348,9 +395,7 @@ fn resolve_upstream(
     } else {
         (rendered, None, None)
     };
-    let address =
-        if is_url(&from) { from } else { crate::files::expand_tilde(&project.root, &from)?.display().to_string() };
-    Ok(Some(UpstreamFork { address, at, dir }))
+    Ok(Some(UpstreamFork { address: address(project, from)?, at, dir }))
 }
 
 /// Whether git reads `from` as an address. `C:\folder` is a path.
