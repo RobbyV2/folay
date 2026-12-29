@@ -15,7 +15,7 @@ fn get_from_a_checkout_reads_only_listed_files_and_saved_edits() {
     let url = w.remote("ov", &[(".gitignore", "ignored\n"), ("listed", "value")]);
     let checkout = w.checkout(&url, "mine");
     checkout.write("ignored", "local only");
-    p.folay(&["clone", checkout.path().to_str().unwrap(), "--place", "copy"]);
+    p.folay(&["clone", checkout.path().to_str().unwrap(), "--name", "mine", "--place", "copy"]);
     assert_eq!(p.folay(&["get", "-l", "mine", "listed"]), "value");
     for path in [".git/config", "ignored", "../mine/listed"] {
         p.folay_fails(&["get", "-l", "mine", path]);
@@ -429,4 +429,50 @@ fn secretspec_provider_v1_protocol() {
     assert_eq!(responses[4]["result"]["exists"], true);
     assert_eq!(responses[5]["result"]["declarations"]["API_KEY"]["ref"]["item"], "API_KEY");
     assert_eq!(responses[6]["result"], json!({}));
+}
+
+#[test]
+fn a_missing_upstream_branch_cannot_name_local_work() {
+    let w = World::new();
+    let own = w.remote("own", &[("A", "original")]);
+    let up = w.remote("up", &[("A", "original")]);
+    let c = w.checkout(&own, "overlay");
+    c.git(&["switch", "-qc", "notes"]);
+    c.write("draft", "unpublished");
+    c.git(&["add", "draft"]);
+    c.git(&["commit", "-qm", "local"]);
+    c.git(&["switch", "-q", "main"]);
+    let p = w.project("project");
+    p.local(&format!(
+        "stack=['mine']\n[layer.mine]\nfrom='../overlay'\nupstream='up'\n[layer.up]\nfrom='{up}'\nref='notes'\n"
+    ));
+    assert!(p.folay_fails(&["sync"]).contains("notes"));
+    assert!(!p.exists("draft"));
+    assert_eq!(w.folder("own.git", &[]).git(&["ls-tree", "main", "draft"]), "");
+}
+
+#[test]
+fn the_last_complete_fetch_belongs_to_its_remote() {
+    let w = World::new();
+    let first = w.remote("one", &[("A", "shared")]);
+    let second = w.remote("two", &[]);
+    let c = w.folder("overlay", &[]);
+    c.git(&["clone", "-q", "-c", "protocol.version=2", "--filter=blob:none", &first, "."]);
+    c.git(&["remote", "add", "work", &second]);
+    c.git(&["push", "-q", "work", "main"]);
+    c.git(&["branch", "other", "--track", "work/main"]);
+    let peer = w.checkout(&first, "peer");
+    peer.write("draft", "unpublished in work");
+    peer.publish("for one");
+    let p = w.project("project");
+    p.local("stack=['mine']\n[layer.mine]\nfrom='../overlay'\n");
+    p.folay(&["sync"]);
+    assert_eq!(p.read("draft"), "unpublished in work");
+    c.git(&["switch", "-q", "other"]);
+    std::fs::rename(w.path("two.git"), w.path("away")).unwrap();
+    p.folay_fails(&["sync"]);
+    assert_eq!(c.git(&["ls-tree", "HEAD", "draft"]), "");
+    std::fs::rename(w.path("away"), w.path("two.git")).unwrap();
+    p.folay(&["sync"]);
+    assert_eq!(w.folder("two.git", &[]).git(&["ls-tree", "main", "draft"]), "");
 }

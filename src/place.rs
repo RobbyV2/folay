@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Error, Result};
 
 use crate::access::{self, Access};
-use crate::files::{Content, Files};
+use crate::files::{self, Content, Files, Hash, Newer, Overtaken};
 use crate::path::RelPath;
 use crate::plan::Link;
 use crate::state::{Placed, State};
@@ -17,42 +17,74 @@ pub enum Action {
     /// Instead of a link. Writing through a hard link would change the other file too.
     Replace(Content),
     Link(Link, PathBuf),
+    /// Also a folder that a provider made.
     Remove,
-    /// Removes a provider-managed directory that folay recorded and verified unchanged.
-    RemoveDir,
 }
 
 /// What to do at a path, if anything, and what is there afterwards. `placed` is `None` for a path folay gives up.
 pub struct Step {
     pub path: RelPath,
+    /// What an action finds there. Nothing else gives way to it.
+    pub seen: Option<Hash>,
     pub action: Option<Action>,
     pub placed: Option<Placed>,
     pub access: Access,
-    /// True when permissions should be ensured even if file bytes are unchanged.
-    pub reapply_access: bool,
-    /// True for replaced tracked paths where git may restore the project's version between scan and place.
-    pub is_replaced: bool,
 }
 
 impl Step {
+    pub fn giving_up(path: &RelPath, seen: Option<Hash>, action: Option<Action>) -> Self {
+        Self { path: path.clone(), seen, action, placed: None, access: Access::Inherit }
+    }
+
+    /// Whether the record already says all of it, and nothing has to be done.
+    pub fn is_done(&self, state: &State) -> bool {
+        self.action.is_none() && self.access.is_inherit() && self.placed.as_ref() == state.placed.get(&self.path)
+    }
+
     pub fn announce(&self) {
         if let Some(action) = &self.action {
             println!("{action} {}", self.path);
         }
     }
 
-    fn carry_out(&self, files: &Files) -> Result<()> {
-        match &self.action {
-            Some(Action::Write(content)) => files.write(&self.path, content),
-            Some(Action::Replace(content)) => {
-                files.remove(&self.path)?;
-                files.write(&self.path, content)
+    fn carry_out(&mut self, files: &Files) -> Result<()> {
+        let Some(action) = &self.action else { return Ok(()) };
+        let mut put = || match action {
+            Action::Write(content) | Action::Replace(content) => files.create(&self.path, content),
+            Action::Link(link, target) => {
+                // Where that fails the copy will do.
+                let pass_on = || {
+                    #[cfg(unix)]
+                    if let Some(seen) = &self.seen {
+                        let _ = files.pass_on(&self.path, seen, target);
+                    }
+                };
+                if *link == Link::Hardlink {
+                    pass_on();
+                    if let Some(placed) = &mut self.placed {
+                        placed.hardlink = Some(crate::session::hardlink_id(target)?);
+                    }
+                    return files.link(&self.path, *link, target);
+                }
+                files.link(&self.path, *link, target)?;
+                pass_on();
+                Ok(())
             }
-            Some(Action::Link(link, target)) => files.link(&self.path, *link, target),
-            Some(Action::Remove) => files.remove(&self.path),
-            Some(Action::RemoveDir) => files.remove_provider_dir(&self.path),
-            None => Ok(()),
+            Action::Remove => Ok(()),
+        };
+        let Some(seen) = &self.seen else { return put() };
+        if let Action::Write(content) = action
+            && files.overwrite(&self.path, Some(seen), content)?
+        {
+            return Ok(());
         }
+        let is_seen = |old: &RelPath| {
+            let is_dir = seen.is_folder();
+            let there =
+                if is_dir { files::folder_hash(&old.join_to(files.root()), None) } else { files.hash_of(old, None) };
+            Ok(there?.as_ref() == Some(seen))
+        };
+        files.exchange(&self.path, is_seen, put)
     }
 }
 
@@ -61,78 +93,53 @@ impl fmt::Display for Action {
         f.write_str(match self {
             Self::Write(_) | Self::Replace(_) => "write",
             Self::Link(..) => "link",
-            Self::Remove | Self::RemoveDir => "remove",
+            Self::Remove => "remove",
         })
     }
 }
 
-/// Carries out the steps and returns those that failed. The record says beforehand which files are written, with what
-/// was there. If that is interrupted or fails mid-write, `writing: true` stays set so a truncated file is not treated as an edit.
+/// Carries out the steps and returns those that failed. The record says beforehand which files are written, with what was
+/// there, and it says so until they are whole. The beginning of one is then not taken for an edit.
 pub fn apply(files: &Files, state: &mut State, steps: Vec<Step>, quiet: bool) -> Result<Vec<(RelPath, Error)>> {
-    let mut expected_hashes = BTreeMap::new();
-    for step in steps.iter().filter(|step| step.action.is_some()) {
-        if let Some(placed) = &step.placed {
-            let before = state.placed.get(&step.path);
-            if placed.version.is_some()
-                && !step.is_replaced
-                && let Some(prev) = before
-                && !prev.writing
-                && prev.link.is_none()
-            {
-                expected_hashes.insert(step.path.clone(), prev.hash.clone());
-            }
-            let (hash, link, custom_mode) = before
-                .map_or_else(Default::default, |before| (before.hash.clone(), before.link.clone(), before.custom_mode));
-            let written = Placed {
-                hash,
-                link,
-                version: placed.version.clone(),
-                edits: placed.edits.clone(),
-                writing: true,
-                custom_mode,
-            };
-            state.placed.insert(step.path.clone(), written);
+    let mut before = BTreeMap::new();
+    for step in &steps {
+        if let (Some(placed), Some(Action::Write(content) | Action::Replace(content))) = (&step.placed, &step.action)
+            && matches!(content, Content::File { .. })
+        {
+            let known = state.placed.get(&step.path).cloned();
+            let mut writing = known.clone().unwrap_or_else(|| Placed::generated(Hash::from(String::new())));
+            writing.writing = true;
+            writing.version.clone_from(&placed.version);
+            writing.edits.clone_from(&placed.edits);
+            state.placed.insert(step.path.clone(), writing);
+            before.insert(step.path.clone(), known);
         }
     }
-    state.store()?;
-    let mut failed = Vec::new();
-    for step in steps {
-        // Re-check hash immediately before overwriting an existing regular file so a concurrent editor save is not lost.
-        if matches!(step.action, Some(Action::Write(_)))
-            && let Some(expected) = expected_hashes.get(&step.path)
-            && !step.path.join_to(files.root()).is_symlink()
-        {
-            let custom_mode = matches!(step.access, Access::Custom(ref spec) if spec.mode.is_some())
-                || state.placed.get(&step.path).is_some_and(|p| p.custom_mode);
-            let current = if custom_mode { files.bytes_hash_of(&step.path) } else { files.hash_of(&step.path) };
-            let expected_cmp =
-                if custom_mode { expected.split_whitespace().next().unwrap_or(expected) } else { expected };
-            if let Ok(Some(current)) = current
-                && current != expected_cmp
-            {
-                if let Some(entry) = state.placed.get_mut(&step.path) {
-                    entry.writing = false;
-                }
-                failed.push((
-                    step.path,
-                    anyhow::anyhow!("file changed on disk while placing; run again to keep your edit"),
-                ));
-                continue;
-            }
-        }
+    if !before.is_empty() {
+        state.store()?;
+    }
+    let (mut failed, mut written) = (Vec::new(), Vec::new());
+    for mut step in steps {
+        let known = before.remove(&step.path);
         if let Err(error) = step.carry_out(files) {
-            // Keep `writing: true` in `state.placed` so a truncated write (e.g. disk full) is never mistaken for an edit.
+            let is_untouched = || files.hash_of(&step.path, None).is_ok_and(|now| now == step.seen);
+            if let Some(known) = known.filter(|_| error.is::<Newer>() || is_untouched()) {
+                match known {
+                    Some(known) => state.placed.insert(step.path.clone(), known),
+                    None => state.placed.remove(&step.path),
+                };
+            }
+            if let Some(Overtaken(old)) = error.downcast_ref() {
+                state.keep_overtaken(&step.path, old)?;
+            }
             failed.push((step.path, error));
             continue;
         }
-        let is_link_write = matches!(
-            &step.action,
-            Some(Action::Write(Content::Link(_)) | Action::Replace(Content::Link(_)) | Action::Link(..))
-        );
-        if !is_link_write
-            && !step.access.is_inherit()
-            && step.placed.is_some()
-            && (step.action.is_some() || step.reapply_access)
+        if known.is_some() {
+            written.push(step.path.join_to(files.root()));
+        }
+        if step.placed.is_some()
+            && (step.action.is_some() || !step.access.is_inherit())
             && let Err(error) = files.checked_path(&step.path).and_then(|path| access::apply(&path, &step.access))
         {
             failed.push((step.path.clone(), error));
@@ -145,6 +152,7 @@ pub fn apply(files: &Files, state: &mut State, steps: Vec<Step>, quiet: bool) ->
             None => state.placed.remove(&step.path),
         };
     }
+    files::sync(&written)?;
     state.store()?;
     Ok(failed)
 }

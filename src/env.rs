@@ -246,7 +246,7 @@ fn compose_up(cli: &Cli, raw: bool, pull: bool) -> Result<()> {
     let mut session = Session::open(cli)?;
     session.quiet = true;
     if pull {
-        session.pull(&[])?;
+        session.pull(&[], crate::source::PullMode::Manual)?;
         session.settle()?;
         let troubles = session.troubles();
         if !troubles.is_empty() {
@@ -367,7 +367,8 @@ struct SecretSpecState {
 impl SecretSpecState {
     /// Opens the project on dry-run copies so read-only RPCs never mutate `.git/folay` or `.git/info`.
     fn open_session(&self) -> Result<Session> {
-        let mut session = Session::open_at(&self.folder, &self.set, true)?;
+        let mut session =
+            Session::open_at(std::sync::Arc::new(crate::git::Git::find()?), &self.folder, &self.set, true)?;
         session.quiet = true;
         Ok(session)
     }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use config::{ConfigError, Environment, File, FileFormat, Map, Source as ConfigSo
 use etcetera::BaseStrategy as _;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
-use toml_edit::{DocumentMut, Item, Key, Table};
+use toml_edit::{DocumentMut, Item, Key, Table, TableLike};
 
 use crate::access::Access;
 use crate::project::Project;
@@ -71,6 +71,8 @@ pub struct Config<A = Accept> {
     pub provider: BTreeMap<String, Provider>,
     /// Projects or globs watched by `folay watch` when no path argument is given.
     pub projects: Vec<String>,
+    /// Whether the rounds of `folay watch` get a process of their own.
+    pub isolate: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -123,11 +125,29 @@ fn deserialize_triggers<'de, D: Deserializer<'de>>(deserializer: D) -> std::resu
     deserializer.deserialize_any(TriggersVisitor)
 }
 
-/// When a layer syncs automatically.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Trigger {
+/// What git starts folay for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
+pub enum GitEvent {
     Checkout,
     Commit,
+    /// Of use to sparse placement only. Layers cannot name it.
+    Merge,
+}
+
+impl fmt::Display for GitEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Checkout => "checkout",
+            Self::Commit => "commit",
+            Self::Merge => "merge",
+        })
+    }
+}
+
+/// When a layer syncs automatically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Trigger {
+    Git(GitEvent),
     Change,
     Every(Duration),
 }
@@ -135,10 +155,20 @@ pub enum Trigger {
 impl Trigger {
     pub fn parse(text: &str) -> Result<Self> {
         match text {
-            "checkout" => Ok(Self::Checkout),
-            "commit" => Ok(Self::Commit),
+            "checkout" => Ok(Self::Git(GitEvent::Checkout)),
+            "commit" => Ok(Self::Git(GitEvent::Commit)),
             "change" => Ok(Self::Change),
             other => Ok(Self::Every(parse_duration(other)?)),
+        }
+    }
+}
+
+impl fmt::Display for Trigger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Git(event) => event.fmt(f),
+            Self::Change => f.write_str("change"),
+            Self::Every(interval) => write!(f, "{}s", interval.as_secs()),
         }
     }
 }
@@ -511,16 +541,39 @@ impl Places {
         Ok(false)
     }
 
-    /// Project discovery precedes opening a project. Only user settings and run overrides apply.
-    /// The second value identifies overrides a login service would otherwise lose.
-    pub fn user_projects(set: &[String]) -> Result<(Vec<String>, bool)> {
-        let places = Self { user: user_config_dir()?, shared: PathBuf::new(), pending: BTreeMap::new() };
-        let merged = with_overrides(user_sources(&places)?, set)?;
-        let overridden =
-            merged.collect()?.get("projects").is_some_and(|v| matches!(v.origin(), Some("-c" | "the environment")));
-        let mut projects = typed(merged)?.projects;
-        projects.retain(|path| !path.is_empty());
-        Ok((projects, overridden))
+    fn of_user() -> Result<Self> {
+        Ok(Self { user: user_config_dir()?, shared: PathBuf::new(), pending: BTreeMap::new() })
+    }
+
+    /// What applies before a project is known: only the user's settings and the overrides of this run.
+    pub fn user_config(set: &[String]) -> Result<Config> {
+        let mut config = typed(with_overrides(user_sources(&Self::of_user()?)?, set)?)?;
+        config.projects.retain(|path| !path.is_empty());
+        Ok(config)
+    }
+
+    /// The `projects` in the user's files, which are all that a service sees.
+    pub fn listed_projects() -> Result<Vec<String>> {
+        Ok(typed(user_sources(&Self::of_user()?)?.build()?)?.projects)
+    }
+
+    /// Adds to `projects` in the user's file that sets it, or in `config.toml`.
+    pub fn list_projects(paths: &[String]) -> Result<()> {
+        let mut places = Self::of_user()?;
+        let mut file = places.user();
+        for other in places.user_files()? {
+            if places.text(&other)?.parse::<DocumentMut>()?.contains_key("projects") {
+                file = other;
+            }
+        }
+        let mut document: DocumentMut = places.text(&file)?.parse()?;
+        let list = document.entry("projects").or_insert_with(|| toml_edit::value(toml_edit::Array::new()));
+        let list = list.as_array_mut().context("`projects` is not a list")?;
+        for path in paths {
+            append(list, path);
+        }
+        places.stage(file, document.to_string())?;
+        places.save_pending()
     }
 
     pub fn local(&self) -> PathBuf {
@@ -655,6 +708,11 @@ impl Loaded {
         Ok(Self { config: typed(merged.clone())?, root, order, merged, stack_from })
     }
 
+    /// The layers in use that a config defines, lowest first.
+    pub fn layers(&self) -> impl Iterator<Item = (&LayerName, &Layer)> {
+        self.order.iter().filter_map(|name| self.config.layer.get_key_value(name))
+    }
+
     pub fn settings(&self) -> Result<Vec<Setting>> {
         let mut settings = Vec::new();
         for (key, value) in self.merged.collect()? {
@@ -757,6 +815,20 @@ fn merge(places: &Places, layers: &[LayerName], set: &[String]) -> Result<config
     let offered = std::iter::once(None).chain(layers.iter().map(Some)).map(|layer| places.accepted(layer));
     for file in offered {
         merged = places.add_file::<Refused>(merged, file)?;
+    }
+    // When to sync is a matter of the device, whatever a layer brings along.
+    for file in places.user_files()? {
+        let document: DocumentMut = places.text(&file)?.parse()?;
+        let layers = document.get("layer").and_then(Item::as_table_like).into_iter().flat_map(TableLike::iter);
+        let mut own = String::new();
+        for (name, layer) in layers {
+            for key in ["pull", "push"] {
+                if let Some(triggers) = layer.get(key) {
+                    own = edited(&own, &format!("layer.{}.{key}", quoted(name)), Some(triggers.to_string().trim()))?;
+                }
+            }
+        }
+        merged = merged.add_source(NamedToml { name: file.display().to_string(), text: own });
     }
     merged = places.add_file::<Accept>(merged, places.local())?;
     with_overrides(merged, set)
@@ -880,7 +952,7 @@ pub fn read_or_empty(file: &Path) -> Result<String> {
     }
 }
 
-fn user_config_dir() -> Result<PathBuf> {
+pub fn user_config_dir() -> Result<PathBuf> {
     #[cfg(unix)]
     {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -922,6 +994,21 @@ fn write(file: &Path, text: &str, private: bool) -> Result<()> {
     }
     temp.persist(&target).map_err(|e| e.error).with_context(|| format!("cannot replace {}", target.display()))?;
     Ok(())
+}
+
+/// Keeps a list with one entry per line in that form. A comment behind the last entry stays with it.
+fn append(list: &mut toml_edit::Array, text: &str) {
+    let raw = |text: Option<&toml_edit::RawString>| text.and_then(|raw| raw.as_str()).unwrap_or_default().to_owned();
+    let before = raw(list.iter().last().and_then(|last| last.decor().prefix()));
+    let after = raw(Some(list.trailing()));
+    let mut value = toml_edit::Value::from(text);
+    if let Some(line) = before.rfind('\n').and_then(|at| before.get(at..)) {
+        value.decor_mut().set_prefix(format!("{}{line}", after.trim_end()));
+        list.set_trailing("\n");
+        list.push_formatted(value);
+    } else {
+        list.push(value);
+    }
 }
 
 /// `text` with one setting changed or, for `None`, removed. Comments stay.
@@ -981,6 +1068,40 @@ pub fn edited(text: &str, key: &str, value: Option<&str>) -> Result<String> {
     Ok(document.to_string())
 }
 
+/// The settings of `ours` with what `theirs` changed since `base`, key by key. A key that both changed differently is a
+/// clash, for which `side` decides. `None` if there is no side.
+pub fn joined(ours: &str, base: &str, theirs: &str, side: Option<Conflict>) -> Result<Option<String>> {
+    fn join(ours: &mut dyn TableLike, base: &dyn TableLike, theirs: &dyn TableLike, side: Option<Conflict>) -> bool {
+        let keys: BTreeSet<String> = base.iter().chain(theirs.iter()).map(|(key, _)| key.to_owned()).collect();
+        // A table prints what is in it only as a value.
+        let text = |item: Option<&Item>| Some(item?.clone().into_value().ok()?.to_string().trim().to_owned());
+        keys.iter().all(|key| {
+            let (before, new) = (base.get(key), theirs.get(key));
+            let own = text(ours.get(key));
+            if own == text(new) || text(before) == text(new) {
+                return true;
+            }
+            if let (Some(own), Some(new)) =
+                (ours.get_mut(key).and_then(Item::as_table_like_mut), new.and_then(Item::as_table_like))
+            {
+                let empty = Table::new();
+                return join(own, before.and_then(Item::as_table_like).unwrap_or(&empty), new, side);
+            }
+            if own == text(before) || side == Some(Conflict::Theirs) {
+                match new {
+                    Some(item) => ours.insert(key, item.clone()),
+                    None => ours.remove(key),
+                };
+                return true;
+            }
+            side == Some(Conflict::Mine)
+        })
+    }
+    let (mut ours, base, theirs): (DocumentMut, DocumentMut, DocumentMut) =
+        (ours.parse()?, base.parse()?, theirs.parse()?);
+    Ok(join(ours.as_table_mut(), base.as_table(), theirs.as_table(), side).then(|| ours.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1036,6 +1157,48 @@ mod tests {
         assert!(places.save_pending().is_err());
         assert_eq!(fs::read_to_string(places.local()).unwrap(), "# original\n");
         assert!(!places.accepted(Some(&layer)).exists());
+    }
+
+    #[test]
+    fn settings_of_two_devices_join_key_by_key() {
+        let base = "# mine\n[paths]\nA = true\nB = true\n";
+        let ours = "# mine\n[paths]\nA = true\nB = true\n\"docs/\" = true\n[layer.x]\nplace = 'copy'\n";
+        let theirs = "# mine\n[paths]\nB = false\nnotes = true\n[layer.x]\npull = ['1m']\n";
+        let joined_text = joined(ours, base, theirs, None).unwrap().unwrap();
+        let config = parse::<Accept>(&joined_text).unwrap();
+        assert_eq!(config.paths.keys().collect::<Vec<_>>(), ["B", "docs/", "notes"]);
+        assert_eq!(config.paths["B"], Rule::Off);
+        let layer = &config.layer[&LayerName::parse("x").unwrap()];
+        assert!(layer.place == Some(Place::Copy) && layer.pull.len() == 1 && joined_text.starts_with("# mine"));
+
+        let base = "[layer.x]\nplace = 'copy'\n[env]\nA = '1'\n";
+        let (one, two) = (base.replace("'copy'", "'symlink'"), base.replace("'1'", "'2'"));
+        assert_eq!(joined(&one, base, &two, None).unwrap().unwrap(), one.replace("'1'", "'2'"));
+        assert_eq!(joined(&one, base, "[env]\nA = '1'\n", None).unwrap(), None);
+
+        let base = "# mine\n[paths]\nA = true\nB = true\n";
+        let (one, two) = ("[paths]\nA = false\n", "[paths]\nA = ['x']\n");
+        assert_eq!(joined(one, base, two, None).unwrap(), None);
+        assert_eq!(joined(one, one, two, Some(Conflict::Mine)).unwrap().as_deref(), Some(two));
+        assert_eq!(joined(one, "", two, Some(Conflict::Mine)).unwrap().as_deref(), Some(one));
+        assert_eq!(joined(one, "", two, Some(Conflict::Theirs)).unwrap().as_deref(), Some(two));
+    }
+
+    #[test]
+    fn a_trigger_reads_what_it_prints() {
+        for (text, trigger) in [
+            ("checkout", Trigger::Git(GitEvent::Checkout)),
+            ("commit", Trigger::Git(GitEvent::Commit)),
+            ("change", Trigger::Change),
+            ("15m", Trigger::Every(Duration::from_mins(15))),
+            ("1h30m", Trigger::Every(Duration::from_mins(90))),
+        ] {
+            assert_eq!(Trigger::parse(text).unwrap(), trigger);
+            assert_eq!(Trigger::parse(&trigger.to_string()).unwrap(), trigger);
+        }
+        for text in ["", "0s", "merge", "nonsense"] {
+            assert!(Trigger::parse(text).is_err(), "{text}");
+        }
     }
 
     #[test]

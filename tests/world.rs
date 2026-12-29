@@ -66,6 +66,15 @@ impl World {
         self.folder(name, &[])
     }
 
+    /// A `PATH` where this shell script is git. In it `git` is the usual one.
+    #[cfg(unix)]
+    pub fn path_with_git(&self, script: &str) -> std::ffi::OsString {
+        let bin = self.folder("bin", &[("git", &format!("#!/bin/sh\nPATH=${{PATH#*:}}\n{script}\n"))]);
+        fs::set_permissions(bin.path.join("git"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        std::env::join_paths(std::iter::once(bin.path).chain(std::env::split_paths(&path))).unwrap()
+    }
+
     pub fn user_config(&self, toml: &str) {
         self.folder("home/config/folay", &[("user.toml", toml)]);
     }
@@ -122,7 +131,7 @@ impl Dir {
     }
 
     pub fn read(&self, rel: &str) -> String {
-        fs::read_to_string(self.path.join(rel)).unwrap()
+        fs::read_to_string(self.path.join(rel)).unwrap_or_else(|error| panic!("{rel}: {error}"))
     }
 
     /// Writes the project's local folay config.
@@ -161,6 +170,11 @@ impl Dir {
         self.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
     }
 
+    #[cfg(unix)]
+    pub fn program(&self, name: &str, args: &[&str]) -> String {
+        succeeded(name, args, &self.output(OsStr::new(name), args, &[]))
+    }
+
     pub fn git(&self, args: &[&str]) -> String {
         succeeded("git", args, &self.output(OsStr::new("git"), args, &[]))
     }
@@ -187,9 +201,11 @@ impl Dir {
         Status(serde_json::from_str(&self.folay(&["status", "--json"])).unwrap())
     }
 
-    /// Spawns `folay` in the background with this directory's isolated environment.
+    /// Spawns `folay` in the background with this directory's isolated environment. What it says goes to `home/log`.
     pub fn spawn_folay(&self, args: &[&str], env: &[(&str, &OsStr)]) -> std::process::Child {
-        self.command(OsStr::new(env!("CARGO_BIN_EXE_folay")), args, env).spawn().unwrap()
+        let log = fs::File::options().create(true).append(true).open(self.home.join("log")).unwrap();
+        let mut command = self.command(OsStr::new(env!("CARGO_BIN_EXE_folay")), args, env);
+        command.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap()
     }
 
     pub fn secretspec(&self, frames: &[impl std::fmt::Display]) -> Vec<serde_json::Value> {

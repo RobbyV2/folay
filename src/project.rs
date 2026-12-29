@@ -1,14 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{self, File, TryLockError};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 
 use crate::config::LayerName;
-use crate::files;
+use crate::files::{self, Content};
 use crate::git::{self, Git, Repo};
 use crate::path::RelPath;
 use crate::plan::CONFIG;
+
+/// What a template can call the project.
+type Names = BTreeMap<&'static str, String>;
 
 /// Environment variable carrying lock paths already held by an outer folay process.
 pub const LOCKED_REPOS_ENV: &str = "FOLAY_LOCKED_REPOS";
@@ -26,7 +32,30 @@ pub struct Tracked {
     entries: BTreeMap<RelPath, (IndexMode, Option<RelPath>)>,
     pub skipped: BTreeSet<RelPath>,
     ignore_case: bool,
+    /// The index that this was read from.
+    index: Option<IndexStamp>,
 }
+
+/// Git replaces its index as a whole.
+#[derive(PartialEq, Eq)]
+struct IndexStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+/// Git is changing files of the project, or did so since its index was read.
+#[derive(Debug)]
+pub struct GitIsWriting;
+
+impl fmt::Display for GitIsWriting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("git is at work in this project and holds its index.lock. Run it again when git is done")
+    }
+}
+
+impl std::error::Error for GitIsWriting {}
 
 impl Tracked {
     pub fn insert(&mut self, path: RelPath, mode: IndexMode) {
@@ -69,7 +98,14 @@ impl Tracked {
     }
 }
 
+#[derive(Default)]
+struct Config {
+    ignore_case: bool,
+    origin: Option<String>,
+}
+
 /// The git repository folay places files into.
+#[derive(Clone)]
 pub struct Project {
     pub root: PathBuf,
     /// Git's data of this worktree.
@@ -147,18 +183,52 @@ impl Project {
         Repo::at(&self.root)
     }
 
-    /// The names a template can use. `host` and `owner` are missing without an `origin`.
-    pub fn names(&self, git: &Git) -> Result<BTreeMap<&'static str, String>> {
-        let ask = |args: &[&str]| git.ask(&self.repo(), args);
+    /// Asks git for all at once. Names that cannot be read must not keep the caller from what it does with the rest.
+    pub fn look(&self, git: &Git) -> Result<(Tracked, Result<Names>)> {
+        std::thread::scope(|scope| {
+            let stamp = self.index_stamp();
+            let index = scope.spawn(|| self.index(git, &[]));
+            let branch = scope.spawn(|| self.branch(git));
+            let config = self.config(git)?;
+            let mut tracked = self.tracked_in(git, &joined(index)?, config.ignore_case, &[])?;
+            tracked.index = stamp;
+            Ok((tracked, joined(branch).and_then(|branch| self.names_of(config, branch))))
+        })
+    }
+
+    pub fn names(&self, git: &Git) -> Result<Names> {
+        self.names_of(self.config(git)?, self.branch(git)?)
+    }
+
+    pub fn branch(&self, git: &Git) -> Result<Option<String>> {
+        git.ask(&self.repo(), &["symbolic-ref", "--short", "-q", "HEAD"])
+    }
+
+    fn config(&self, git: &Git) -> Result<Config> {
+        let keys = ["config", "--null", "--get-regexp", r"^(core\.ignorecase|remote\.origin\.url)$"];
+        let mut config = Config::default();
+        for setting in git.ask(&self.repo(), &keys)?.unwrap_or_default().split_terminator('\0') {
+            match setting.split_once('\n').unwrap_or((setting, "true")) {
+                ("core.ignorecase", value) => {
+                    config.ignore_case = ["true", "yes", "on", "1"].iter().any(|yes| value.eq_ignore_ascii_case(yes));
+                }
+                (_, value) => config.origin = Some(value.to_owned()),
+            }
+        }
+        Ok(config)
+    }
+
+    /// `host` and `owner` are missing without an `origin`.
+    fn names_of(&self, config: Config, branch: Option<String>) -> Result<Names> {
         let folder = self.root.file_name().context("the project folder has no name")?;
         let mut names = BTreeMap::from([
             ("os", std::env::consts::OS.to_owned()),
             ("project", folder.to_string_lossy().into_owned()),
         ]);
-        if let Some(branch) = ask(&["symbolic-ref", "--short", "-q", "HEAD"])? {
+        if let Some(branch) = branch {
             names.insert("branch", branch);
         }
-        if let Some(origin) = ask(&["config", "--get", "remote.origin.url"])? {
+        if let Some(origin) = config.origin {
             let url = gix_url::parse(origin.as_str()).with_context(|| format!("cannot read the origin {origin}"))?;
             let path = url.path.to_string();
             let path = path.trim_matches('/').trim_end_matches(".git");
@@ -175,21 +245,57 @@ impl Project {
     }
 
     pub fn ignore_case(&self, git: &Git) -> Result<bool> {
-        Ok(git.ask(&self.repo(), &["config", "--bool", "core.ignoreCase"])?.as_deref() == Some("true"))
-    }
-
-    pub fn tracked(&self, git: &Git) -> Result<Tracked> {
-        self.tracked_paths(git, self.ignore_case(git)?, &[])
+        Ok(self.config(git)?.ignore_case)
     }
 
     pub fn tracked_paths(&self, git: &Git, ignore_case: bool, specs: &[&str]) -> Result<Tracked> {
-        let repo = self.repo();
-        let mut tracked = Tracked { ignore_case, ..Tracked::default() };
+        self.tracked_in(git, &self.index(git, specs)?, ignore_case, specs)
+    }
+
+    fn index_stamp(&self) -> Option<IndexStamp> {
+        let meta = self.git_dir.join("index").metadata().ok()?;
+        #[cfg(unix)]
+        let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+        Some(IndexStamp {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+            #[cfg(unix)]
+            ino,
+        })
+    }
+
+    /// Whether git wrote no file since `tracked` was read. It locks its index before the first one and replaces it after
+    /// the last.
+    pub fn is_still(&self, tracked: &Tracked) -> bool {
+        self.index_stamp() == tracked.index && !self.git_dir.join("index.lock").exists()
+    }
+
+    /// Whether the project's repository has a content, as it does with all that git writes into the folder.
+    pub fn has(&self, git: &Git, path: &RelPath, content: &Content) -> Result<bool> {
+        let mut repo = self.repo();
+        repo.config.insert("filter.folay.clean".to_owned(), String::new());
+        repo.config.insert("filter.folay.required".to_owned(), "false".to_owned());
+        repo.env.insert("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned());
+        let filter = format!("--path={path}");
+        let object = match content {
+            Content::File { bytes, .. } => git.run_with(&repo, &["hash-object", "--stdin", &filter], bytes)?,
+            Content::Link(target) => {
+                git.run_with(&repo, &["hash-object", "--stdin"], target.as_os_str().as_encoded_bytes())?
+            }
+        };
+        Ok(git.ask(&repo, &["cat-file", "-e", std::str::from_utf8(&object)?.trim()])?.is_some())
+    }
+
+    fn index(&self, git: &Git, specs: &[&str]) -> Result<Vec<u8>> {
         // A sparse-aware read can clear skip-worktree in memory merely because the private file is present.
         let list = ["-c", "core.sparseCheckout=false", "ls-files", "-t", "--stage", "-z", "--"];
-        let output = git.run(&repo, &[list.as_slice(), specs].concat())?;
+        git.run(&self.repo(), &[list.as_slice(), specs].concat())
+    }
+
+    fn tracked_in(&self, git: &Git, index: &[u8], ignore_case: bool, specs: &[&str]) -> Result<Tracked> {
+        let mut tracked = Tracked { ignore_case, ..Tracked::default() };
         let mut intents = None;
-        for line in output.split(|b| *b == 0) {
+        for line in index.split(|b| *b == 0) {
             let Ok(line) = std::str::from_utf8(line) else { continue };
             let Some((info, name)) = line.split_once('\t') else { continue };
             let Some((flag, info)) = info.split_once(' ') else { continue };
@@ -236,17 +342,19 @@ impl Project {
         Ok(paths)
     }
 
-    /// Files the project does not track below these pathspecs, hidden ones too, and folders that are repositories of
-    /// their own.
-    pub fn untracked(&self, git: &Git, pathspecs: &[String]) -> Result<(BTreeSet<RelPath>, BTreeSet<RelPath>)> {
+    /// Files the project does not track below these pathspecs, hidden ones too, and as text those that cannot be part of
+    /// an overlay: folders that are repositories of their own, and names that no [`RelPath`] can have.
+    pub fn untracked(&self, git: &Git, pathspecs: &[String]) -> Result<(BTreeSet<RelPath>, BTreeSet<String>)> {
         let args = ["ls-files", "-z", "-o", "--"].into_iter().chain(pathspecs.iter().map(String::as_str));
         let printed = if pathspecs.is_empty() { Vec::new() } else { git.run(&self.repo(), &args.collect::<Vec<_>>())? };
-        let names = printed.split(|byte| *byte == 0).filter_map(|name| std::str::from_utf8(name).ok());
-        let (folders, files): (Vec<_>, Vec<_>) = names.partition(|name| name.ends_with('/'));
-        let parse = |names: Vec<&str>| {
-            names.iter().filter_map(|name| RelPath::parse(name.trim_end_matches('/')).ok()).collect()
-        };
-        Ok((parse(files), parse(folders)))
+        let (mut files, mut others) = (BTreeSet::new(), BTreeSet::new());
+        for name in printed.split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
+            match std::str::from_utf8(name).ok().and_then(|name| RelPath::parse(name).ok()) {
+                Some(path) => drop(files.insert(path)),
+                None => drop(others.insert(String::from_utf8_lossy(name).trim_end_matches('/').to_owned())),
+            }
+        }
+        Ok((files, others))
     }
 
     /// The project's own version of a file it tracks, as git would write it into the folder without folay.
@@ -291,29 +399,39 @@ impl Project {
         Ok(ProjectLock { _held: held })
     }
 
-    /// A busy project must not stall the watcher.
-    pub fn try_lock(&self) -> Result<Option<ProjectLock>> {
-        let mut held = Vec::new();
-        for folder in self.lock_folders() {
-            create_private(folder)?;
-            let Some(file) = try_lock_once(&folder.join("lock"))? else { return Ok(None) };
-            held.push(file);
-        }
-        Ok(Some(ProjectLock { _held: held }))
+    /// The file whose lock the one watcher of a project holds.
+    pub fn watched(&self) -> PathBuf {
+        self.own.join("watched")
     }
+
+    pub fn watch_lock(&self) -> Result<Option<File>> {
+        create_private(&self.own)?;
+        let file = self.watched();
+        for _ in 0..20 {
+            // Somebody who only wants to know whether there is a watcher holds it for a moment.
+            if let Some(lock) = try_lock(&file)? {
+                return Ok(Some(lock));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(None)
+    }
+
+    pub fn is_watched(&self) -> bool {
+        try_lock(&self.watched()).is_ok_and(|lock| lock.is_none())
+    }
+}
+
+pub fn joined<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 pub struct ProjectLock {
     _held: Vec<File>,
 }
 
-fn try_lock_once(path: &Path) -> Result<Option<File>> {
-    let file = File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .with_context(|| format!("cannot open {}", path.display()))?;
+pub fn try_lock(path: &Path) -> Result<Option<File>> {
+    let file = lock_file(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -323,21 +441,21 @@ fn try_lock_once(path: &Path) -> Result<Option<File>> {
 
 /// Waits for another folay that holds the lock. It ends with the file's last handle.
 pub fn lock(path: &Path) -> Result<File> {
-    let file = File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .with_context(|| format!("cannot open {}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            eprintln!("Waiting for another folay");
-            file.lock()?;
-        }
-        Err(TryLockError::Error(error)) => return Err(error.into()),
+    if let Some(file) = try_lock(path)? {
+        return Ok(file);
     }
+    if std::io::stderr().is_terminal() {
+        eprintln!("Waiting for another folay");
+    }
+    let file = lock_file(path)?;
+    file.lock()?;
     Ok(file)
+}
+
+fn lock_file(path: &Path) -> Result<File> {
+    let mut options = File::options();
+    options.create(true).read(true).write(true).truncate(false);
+    options.open(path).with_context(|| format!("cannot open {}", path.display()))
 }
 
 /// Creates a folder that only its owner can look into. It holds copies of files that others may not read.

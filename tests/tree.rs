@@ -58,8 +58,16 @@ fn a_fresh_restore_resolves_directory_links_to_project_files() {
 
     let first = w.project("first");
     let second = w.project("second");
-    for project in [&first, &second] {
-        project.folay(&["clone", &url, "--dir", "factorio-web", "--name", "notes", "--top", "--accept", "auto"]);
+    for (project, auto) in [(&first, true), (&second, false)] {
+        let mut args = vec!["clone", &url, "--dir", "factorio-web", "--name", "notes", "--top"];
+        if auto {
+            args.extend(["--accept", "auto"]);
+        }
+        project.folay(&args);
+        if !auto {
+            project.folay(&["accept", "notes", "--yes"]);
+        }
+        assert_eq!(project.read(".project-notes/CURRENT.md"), "root guide\n");
         project.folay(&["pull"]);
         assert_eq!(project.read(".project-notes/CURRENT.md"), "root guide\n");
         assert!(project.path().join(".project-notes").is_symlink());
@@ -82,6 +90,33 @@ fn a_project_directory_link_still_rejects_an_escape() {
     let error = project.folay_fails(&["pull"]);
     assert!(error.contains("outside"), "{error}");
     assert!(!project.exists(".project-notes/CURRENT.md"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_that_stays_in_a_project_directory_link_keeps_its_text() {
+    let w = World::new();
+    let layer = w.folder("layer", &[("notes/2026", "december"), ("notes/old/plan", "old")]);
+    let links = [("notes/latest", "2026"), ("notes/CURRENT", "latest"), ("notes/l", "../notes/2026")];
+    for (link, target) in links.into_iter().chain([("notes/old/current", "plan")]) {
+        symlink(target, layer.path().join(link)).unwrap();
+    }
+    let p = w.project("app");
+    p.local(
+        "stack = ['layer']\n[layer.layer]\nfrom = '../layer'\n[paths]\n\
+         'notes/' = { place = 'directory', link = 'project' }\n",
+    );
+    p.folay(&["pull"]);
+    assert_eq!(p.folay(&["pull"]), "");
+    p.program("cp", &["-RP", "notes/old", "notes/new"]);
+    p.write("notes/new/plan", "new");
+    p.folay(&["push"]);
+    assert_eq!((layer.read("notes/new/current"), layer.read("notes/old/current")), ("new".into(), "old".into()));
+    for dir in [&p, &layer] {
+        for (link, target) in links.into_iter().chain([("notes/new/current", "plan")]) {
+            assert_eq!(fs::read_link(dir.path().join(link)).unwrap().to_str(), Some(target), "{link}");
+        }
+    }
 }
 
 #[test]
@@ -149,6 +184,81 @@ fn edits_on_two_machines_merge() {
         assert_eq!(b.read("A"), "one\n2\n3\n4\nfive\n", "{conflict}");
         assert_eq!(b.status().of("A", "marks"), json!(["edited"]), "{conflict}");
     }
+}
+
+#[cfg(unix)]
+fn with_filter() -> World {
+    let w = World::new();
+    let home = w.folder("home", &[]);
+    for key in ["filter.rot.clean", "filter.rot.smudge"] {
+        home.git(&["config", "--global", key, "tr 'a-z' 'n-za-m'"]);
+    }
+    w
+}
+
+#[cfg(unix)]
+fn incoming_filter(existing: bool) -> (World, Dir, Dir) {
+    let w = with_filter();
+    let url = w.remote("o", &[("me/app/A", "one\ntwo\nthree\nfour\nfive\n")]);
+    let from = if existing { w.checkout(&url, "mine").path().display().to_string() } else { url.clone() };
+    let p = mono(&w, "app", &from);
+    let peer = w.checkout(&url, "peer");
+    p.write("A", "here\ntwo\nthree\nfour\nfive\n");
+    peer.write(".gitattributes", "A filter=rot\n");
+    peer.write("me/app/A", "one\ntwo\nthree\nfour\nthere\n");
+    peer.publish("enable filter");
+    (w, p, peer)
+}
+
+#[cfg(unix)]
+#[test]
+fn each_commit_uses_its_own_filter_when_merging_edits() {
+    for existing in [false, true] {
+        let (w, p, peer) = incoming_filter(existing);
+        let remote = w.folder("o.git", &[]);
+        p.folay(&["sync"]);
+        assert_eq!(remote.git(&["show", "main:me/app/A"]), "urer\ngjb\nguerr\nsbhe\ngurer");
+        assert_eq!(p.read("A"), "here\ntwo\nthree\nfour\nthere\n");
+
+        peer.git(&["pull", "-q"]);
+        p.write("A", "local\ntwo\nthree\nfour\nthere\n");
+        peer.git(&["rm", ".gitattributes"]);
+        peer.write("me/app/A", "here\ntwo\nthree\nfour\nremote\n");
+        peer.publish("disable filter");
+        p.folay(&["sync"]);
+        assert_eq!(remote.git(&["show", "main:me/app/A"]), "local\ntwo\nthree\nfour\nremote");
+        assert_eq!(p.read("A"), "local\ntwo\nthree\nfour\nremote\n");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_filter_matches_a_name_starting_with_a_space() {
+    let w = with_filter();
+    let url = w.remote("o", &[(".gitattributes", "\" A\" filter=rot\n"), (" A", "one\ntwo\nthree\nfour\nfive\n")]);
+    let p = w.project("app");
+    p.folay(&["clone", &url, "--place", "symlink"]);
+    let peer = w.checkout(&url, "peer");
+    p.write(" A", "here\ntwo\nthree\nfour\nfive\n");
+    peer.write(" A", "one\ntwo\nthree\nfour\nthere\n");
+    peer.publish("another edit");
+    p.folay(&["sync"]);
+    assert_eq!(w.folder("o.git", &[]).git(&["show", "main: A"]), "urer\ngjb\nguerr\nsbhe\ngurer");
+    assert_eq!(p.read(" A"), "here\ntwo\nthree\nfour\nthere\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_smudge_does_not_publish_an_unconverted_file() {
+    let (w, p, _) = incoming_filter(false);
+    let remote = w.folder("o.git", &[]);
+    let before = remote.git(&["rev-parse", "main"]);
+    let error = p.folay_fails(&["-c", "layer.mine.git.\"filter.rot.smudge\"=false", "sync"]);
+    assert!(error.contains("rot"), "{error}");
+    assert_eq!(remote.git(&["rev-parse", "main"]), before);
+    assert_eq!(p.read("A"), "here\ntwo\nthree\nfour\nfive\n");
+    p.folay(&["sync"]);
+    assert_eq!(remote.git(&["show", "main:me/app/A"]), "urer\ngjb\nguerr\nsbhe\ngurer");
 }
 
 #[test]
@@ -491,4 +601,53 @@ fn using_an_existing_checkout_fetches_new_commits_before_placing_files() {
     let p = mono(&w, "app", old.path().to_str().unwrap());
     assert_eq!(p.read("file"), "after");
     assert_eq!(p.git(&["status", "--porcelain"]), "");
+}
+
+/// A fork in a folder whose A has other changes than its upstream's.
+fn forked(fork: &str, upstream: &str) -> (World, Dir) {
+    let w = World::new();
+    let text = "1\n2\n3\n4\n5\n";
+    let (up, own) = (w.remote("up", &[("A", text)]), w.remote("own", &[("fork/A", text), ("other/N", "1\n")]));
+    let p = w.project("app");
+    p.local(&format!("stack = ['mine']\n[layer.mine]\nfrom = '{own}'\ndir = 'fork'\nupstream = '{up}'\n"));
+    p.folay(&["sync"]);
+    let c = w.checkout(&up, "c");
+    c.write("A", upstream);
+    c.write("New", "new\n");
+    c.publish("upstream");
+    p.write("A", fork);
+    (w, p)
+}
+
+#[test]
+fn a_fork_in_a_folder_merges_whatever_git_is_told_about_fast_forwards() {
+    let (w, p) = forked("mine\n2\n3\n4\n5\n", "1\n2\n3\n4\ntheirs\n");
+    for ff in ["only", "false"] {
+        p.git(&["config", "--global", "merge.ff", ff]);
+        p.folay(&["push"]);
+        p.folay(&["sync"]);
+        assert_eq!((p.read("A").as_str(), p.read("New").as_str()), ("mine\n2\n3\n4\ntheirs\n", "new\n"));
+    }
+    assert_eq!(w.folder("own.git", &[]).git(&["ls-tree", "-r", "--name-only", "main"]), "fork/A\nfork/New\nother/N");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_round_never_marks_a_clash_of_commits_in_a_file() {
+    let (w, p) = forked("mine\n2\n3\n4\n5\n", "theirs\n2\n3\n4\n5\n");
+    let rebased = both_edit(("1", "theirs"), ("5", "5"), "rebase");
+    let commit = |p: &Dir| {
+        p.write("A", "mine\n2\n3\n4\n5\n");
+        p.folay(&["git", "commit", "-qam", "by the user"]);
+    };
+    commit(&p);
+    commit(&rebased.2);
+    for (w, p) in [(&w, &p), (&rebased.0, &rebased.2)] {
+        let path = w.path_with_git("git \"$@\"; code=$?; grep -qs '<<<<' \"$FILE\" && touch \"$SEEN\"; exit $code");
+        let (file, seen) = (p.path().join("A"), w.path("seen"));
+        let env = [("PATH", path.as_os_str()), ("FILE", file.as_os_str()), ("SEEN", seen.as_os_str())];
+        assert!(!p.spawn_folay(&["sync"], &env).wait().unwrap().success());
+        assert!(!seen.exists());
+        assert_eq!(p.read("A"), "mine\n2\n3\n4\n5\n");
+    }
 }

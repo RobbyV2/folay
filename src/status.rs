@@ -12,14 +12,18 @@ pub struct Status {
     /// Lowest first.
     pub layers: Vec<LayerStatus>,
     pub paths: Vec<PathStatus>,
+    /// Paths that the next push takes out of a layer.
+    pub removed: BTreeMap<LayerName, BTreeSet<RelPath>>,
     /// Paths a layer holds and the project keeps.
     pub left: BTreeSet<RelPath>,
     /// Paths the project's `.gitignore` un-ignores, so that its git shows them.
     pub unignored: BTreeSet<RelPath>,
-    /// Repositories in the folders of the overlay. They are not part of it.
-    pub skipped: BTreeSet<RelPath>,
+    /// Repositories, special files and names no path can have, in the folders of the overlay. They are not part of it.
+    pub skipped: BTreeSet<String>,
     /// Who has settings that are not accepted.
     pub offers: Vec<String>,
+    /// Whether layers have triggers that only a watcher can run, and there is none.
+    pub unwatched: bool,
     /// What went wrong, by path or layer.
     pub problems: BTreeMap<String, String>,
 }
@@ -29,6 +33,9 @@ pub struct LayerStatus {
     pub name: LayerName,
     pub from: Option<String>,
     pub problem: Option<String>,
+    /// What the last pull and the last push failed on, and a merge that waits for the user.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -65,9 +72,12 @@ impl fmt::Display for Status {
         }
         for layer in &self.layers {
             writeln!(f, "{}: {}", layer.name, layer.from.as_deref().unwrap_or_default())?;
-            if let Some(problem) = &layer.problem {
-                writeln!(f, "  {problem}")?;
+            for problem in layer.problem.iter().chain(&layer.failed) {
+                writeln!(f, "  {}", problem.replace('\n', "\n  "))?;
             }
+        }
+        if self.unwatched {
+            writeln!(f, "Its triggers wait for a watcher. Start one with: folay service install")?;
         }
         for from in &self.offers {
             writeln!(f, "{from} offers settings. Review them with: folay accept")?;
@@ -98,6 +108,11 @@ impl fmt::Display for Status {
                 writeln!(f, "  {} ({source}): {}", path.path, facts.join(", "))?;
             }
         }
+        for (layer, paths) in &self.removed {
+            for path in paths {
+                writeln!(f, "  {path} ({layer}): removed")?;
+            }
+        }
         for path in &self.left {
             writeln!(f, "  {path}: left to the project, which tracks it")?;
         }
@@ -108,8 +123,13 @@ impl fmt::Display for Status {
                 writeln!(f, "  {path}: protected against checkout, visible to git")?;
             }
         }
-        for path in &self.skipped {
-            writeln!(f, "  {path}: a repository of its own, and not part of the overlay")?;
+        for name in &self.skipped {
+            let name = name.replace(char::is_control, "?");
+            writeln!(
+                f,
+                "  {name}: not part of the overlay. It is a repository of its own, a special file, or has a name that \
+                 not every system can have"
+            )?;
         }
         for (name, problem) in &self.problems {
             writeln!(f, "  {name}: {problem}")?;

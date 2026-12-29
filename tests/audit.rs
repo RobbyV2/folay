@@ -487,7 +487,12 @@ fn editing_a_clashed_override_allows_push_and_updates_its_base() {
 
     p.folay(&["pull"]);
     assert_eq!(p.status().of("A", "marks"), json!(["clash"]));
-    assert!(p.folay_fails(&["push"]).contains("override clashed"));
+    // The clash is about one file. Others are sent.
+    p.write("B", "other\n");
+    p.folay(&["add", "B"]);
+    p.folay(&["push"]);
+    assert_eq!(p.status().of("A", "marks"), json!(["clash"]));
+    assert_eq!(w.checkout(&mine_url, "sent").read("B"), "other\n");
 
     p.write("A", "resolved\n");
     p.folay(&["push"]);
@@ -524,7 +529,7 @@ fn staging_an_inplace_resolution_keeps_the_result_through_push() {
     other.publish("other");
 
     let err = p.folay_fails(&["push"]);
-    assert!(err.contains("folay git add"), "{err}");
+    assert!(err.contains("marked in it"), "{err}");
 
     p.write("A", "resolved\n");
     p.folay(&["git", "add", "A"]);
@@ -699,7 +704,7 @@ fn rebase_keeps_a_local_deletion_against_a_remote_edit() {
 }
 
 #[test]
-fn auto_pull_clash_blocks_push_until_resolved() {
+fn a_push_leaves_clashing_commits_to_git() {
     let (_world, p, other) = git_pair(&[("NOTES.md", "base\n")], "place = 'copy'\npull = ['checkout']");
     p.write("NOTES.md", "local\n");
     p.folay(&["git", "add", "-A"]);
@@ -710,7 +715,7 @@ fn auto_pull_clash_blocks_push_until_resolved() {
 
     p.git(&["switch", "-qc", "b2"]);
     let err = p.folay_fails(&["push"]);
-    assert!(err.contains("automatic pull clashed"), "{err}");
+    assert!(err.contains("NOTES.md changed on both sides"), "{err}");
 }
 
 #[test]
@@ -727,7 +732,7 @@ fn automatic_pull_honors_the_mine_conflict_policy() {
 }
 
 #[test]
-fn an_aborted_automatic_pull_restores_uncommitted_edits() {
+fn an_automatic_pull_decides_file_by_file() {
     let (_world, p, other) =
         git_pair(&[("A", "baseA\n"), ("B", "baseB\n")], "pull = ['checkout']\n[paths]\nA = { conflict = 'theirs' }");
     p.write("A", "first-version\n");
@@ -741,8 +746,10 @@ fn an_aborted_automatic_pull_restores_uncommitted_edits() {
     other.publish("remote both");
 
     p.git(&["switch", "-qc", "b1"]);
-    assert_eq!(p.read("A"), "LATEST-WORK\n");
-    assert_eq!(p.read("B"), "localB\n");
+    assert_eq!((p.read("A").as_str(), p.read("B").as_str()), ("remoteA\n", "localB\n"));
+    assert_eq!(p.read(".git/folay/set-aside/mine/A"), "first-version\n");
+    assert_eq!(p.read(".git/folay/set-aside/mine/A.1"), "LATEST-WORK\n");
+    assert_eq!(p.status().of("B", "marks"), json!(["edited", "clash"]));
 }
 
 #[test]

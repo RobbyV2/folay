@@ -292,3 +292,28 @@ fn removed_worktrees_leave_no_sparse_include() {
         "worktrees/other/folay/sparse\nworktrees/custom/folay/sparse"
     );
 }
+
+#[test]
+fn sparse_files_wait_alone_where_another_tool_owns_the_hooks_or_the_patterns() {
+    let w = World::new();
+    let p = w.project("app");
+    let mine = w.folder("mine", &[("S", "1"), ("X", "1")]);
+    p.git(&["config", "core.hooksPath", "../hooks"]);
+    p.local("stack = ['mine']\n[layer.mine]\nfrom = '../mine'\n[paths]\nS = { place = 'sparse' }\n");
+    assert!(p.folay_fails(&["pull"]).starts_with("folay: S: sparse placement requires local hooks"));
+    assert!(p.read("X") == "1" && !p.exists("S") && !p.exists(PATTERNS));
+    p.folay(&["config", "--to", "local", "paths.S.place", "copy"]);
+    assert_eq!(p.read("S"), "1");
+
+    p.git(&["config", "--unset", "core.hooksPath"]);
+    p.folay(&["config", "--to", "local", "paths.S.place", "sparse"]);
+    let patterns = p.read(PATTERNS);
+    p.write(PATTERNS, "/main.rs\n");
+    p.write("S", "2");
+    p.write("X", "2");
+    assert!(p.folay_fails(&["push"]).contains("S: "));
+    assert_eq!((mine.read("S").as_str(), mine.read("X").as_str(), p.read("S").as_str()), ("2", "2", "2"));
+    assert_eq!(p.read(PATTERNS), "/main.rs\n");
+    p.write(PATTERNS, &patterns);
+    p.folay(&["pull"]);
+}

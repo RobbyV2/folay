@@ -6,6 +6,53 @@ fn text(dir: &Dir) -> &str {
     dir.path().to_str().unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn the_first_clone_does_not_lock_the_project_or_outlive_its_settings() {
+    use std::time::{Duration, Instant};
+
+    let wait_for = |ready: &mut dyn FnMut() -> bool| {
+        let start = Instant::now();
+        while !ready() {
+            if start.elapsed() > Duration::from_secs(5) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    };
+    for change in [false, true] {
+        let w = World::new();
+        let p = w.project("app");
+        let url = w.remote("mine", &[("A", "original")]);
+        p.local(&format!("stack = ['mine']\n[layer.mine]\nfrom = '{url}'\n"));
+        let path = w.path_with_git(
+            r#"case " $* " in *" clone "*)
+                echo clone >> "$HOME/calls"
+                while test -f "$HOME/pause"; do sleep 0.05; done;;
+            esac
+            exec git "$@""#,
+        );
+        let home = w.folder("home", &[("pause", "")]);
+        let env = [("PATH", path.as_os_str())];
+        let mut sync = p.spawn_folay(&["sync"], &env);
+        assert!(wait_for(&mut || home.exists("calls")));
+        let mut status = p.spawn_folay(&["status"], &env);
+        let finished = wait_for(&mut || status.try_wait().unwrap().is_some());
+        if change {
+            w.folder("other", &[("A", "replacement")]);
+            p.local("stack = ['mine']\n[layer.mine]\nfrom = '../other'\n");
+        }
+        std::fs::remove_file(home.path().join("pause")).unwrap();
+        assert!(sync.wait().unwrap().success(), "{}", home.read("log"));
+        assert!(status.wait().unwrap().success(), "{}", home.read("log"));
+        assert!(finished, "status waited for the clone");
+        assert_eq!(home.read("calls"), "clone\n");
+        assert_eq!(p.exists(".git/folay/layers/mine"), !change);
+        assert_eq!(p.read("A"), if change { "replacement" } else { "original" });
+    }
+}
+
 #[test]
 fn config_from_a_layer_waits_for_acceptance() {
     let w = World::new();
@@ -156,8 +203,8 @@ fn a_broken_auto_offer_does_not_prevent_recovery() {
     let p = w.project("app");
     let mine = w.folder("mine", &[("folay.toml", "[env]\nVALUE = 'old'\n")]);
     p.folay(&["clone", text(&mine), "--accept", "auto"]);
-    mine.write("folay.toml", "[paths]\nA = { template = true }\n");
-    assert!(p.folay_fails(&["pull"]).contains("requires a layer"));
+    mine.write("folay.toml", "[paths]\nA = { from = 'unknown' }\n");
+    assert!(p.folay_fails(&["pull"]).contains("unknown provider"));
     assert_eq!(p.status().0["offers"], json!(["mine"]));
     assert_eq!(p.folay(&["config", "env.VALUE"]), "old");
     mine.write("folay.toml", "[env]\nVALUE = 'fixed'\n");

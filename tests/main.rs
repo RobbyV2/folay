@@ -3,6 +3,7 @@
 mod audit;
 mod auto;
 mod config;
+mod devices;
 mod e2e;
 mod edits;
 mod folder;
@@ -15,6 +16,7 @@ mod providers;
 mod robust;
 mod safety;
 mod sparse;
+mod speed;
 mod story;
 mod tracked;
 mod tree;

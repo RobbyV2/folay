@@ -1,5 +1,8 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -7,7 +10,7 @@ use crate::world::{Dir, World};
 
 fn wait_until(mut check: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(15) {
+    while start.elapsed() < Duration::from_secs(30) {
         if check() {
             return true;
         }
@@ -25,37 +28,34 @@ impl Watcher {
         git.join("folay")
     }
 
-    fn start(p: &Dir, paths: &[&str]) -> Self {
-        // Wait for the first observed edit, since Git startup time varies across systems.
-        let state = Self::records(p).join("state.json");
-        let modified = || fs::metadata(&state).and_then(|m| m.modified()).ok();
-        let before = modified();
-        let mut watcher = Self(p.spawn_folay(&[&["watch", "--debounce-ms", "100"][..], paths].concat(), &[]));
-        let mut longer = false;
-        let mut updated = false;
+    /// Returns after the first round, which starts once the watcher sees file events.
+    fn start(p: &Dir, args: &[&str]) -> Self {
+        Self::start_with(p, args, &[])
+    }
+
+    fn start_with(p: &Dir, args: &[&str], env: &[(&str, &OsStr)]) -> Self {
+        let mut watcher = Self(p.spawn_folay(&[&["watch", "--debounce-ms", "100"][..], args].concat(), env));
         let ready = wait_until(|| {
             if let Some(status) = watcher.0.try_wait().unwrap() {
                 panic!("folay watch exited during startup with {status}");
             }
-            updated |= modified().is_some_and(|t| Some(t) != before);
-            if updated {
-                return Self::idle(p);
-            }
-            // Windows can skip notifications for repeated zero-byte writes. Change the size on every attempt.
-            p.write("watch-probe", if longer { "xx" } else { "x" });
-            longer = !longer;
-            false
+            Self::is_locked(p, "watched") && Self::idle(p)
         });
-        assert!(
-            ready,
-            "watch timed out waiting for {}",
-            if updated { "project lock release" } else { "a state.json update after probe writes" }
-        );
+        assert!(ready, "watch timed out before it began");
         watcher
     }
 
+    #[cfg(unix)]
+    fn signal(&self) {
+        assert!(Command::new("kill").args(["-TERM", &self.0.id().to_string()]).status().unwrap().success());
+    }
+
     fn idle(p: &Dir) -> bool {
-        fs::File::options().write(true).open(Self::records(p).join("lock")).is_ok_and(|file| file.try_lock().is_ok())
+        !Self::is_locked(p, "lock")
+    }
+
+    fn is_locked(p: &Dir, name: &str) -> bool {
+        fs::File::options().write(true).open(Self::records(p).join(name)).is_ok_and(|file| file.try_lock().is_err())
     }
 
     fn saved(p: &Dir, path: &str, text: &str) -> bool {
@@ -136,6 +136,35 @@ fn checkout_runs_alongside_a_shell_hook_that_exits_and_restores_its_body() {
     p.folay(&["pull"]);
     assert_eq!(fs::read_to_string(&hook).unwrap(), script);
     assert_eq!(fs::metadata(hook).unwrap().permissions().mode() & 0o777, 0o755);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_works_after_a_hook_was_set_up_only_in_part_and_after_folay_went_away() {
+    let w = World::new();
+    w.folder("src", &[("A", "one")]);
+    let p = w.project("app");
+    let settings = "stack = ['mine']\n[layer.mine]\nfrom = '../src'\nplace = 'copy'\n";
+    p.local(&format!("{settings}pull = ['checkout', 'commit']\n"));
+    let program = w.path("folay");
+    fs::copy(env!("CARGO_BIN_EXE_folay"), &program).unwrap();
+
+    let path = w.path_with_git(
+        "case \"$*\" in *'--local hook.'*) test -e \"$ONCE\" && exit 1; : > \"$ONCE\";; esac; exec git \"$@\"",
+    );
+    let once = w.path("once");
+    p.spawn_folay(&["pull"], &[("PATH", &path), ("ONCE", once.as_os_str())]).wait().unwrap();
+    p.git(&["status", "--porcelain"]);
+    p.git(&["switch", "-qc", "first"]);
+    p.local(settings);
+    p.folay(&["pull"]);
+    assert!(!p.read(".git/config").contains("[hook"));
+
+    p.local(&format!("{settings}pull = ['checkout', 'commit']\n"));
+    p.program(program.to_str().unwrap(), &["pull"]);
+    fs::remove_file(program).unwrap();
+    p.git(&["switch", "-qc", "second"]);
+    p.git(&["worktree", "add", "-q", "../linked"]);
 }
 
 #[test]
@@ -308,11 +337,7 @@ fn watch_saves_directory_edits_and_restores_them_after_checkout() {
     assert!(wait_until(|| Watcher::saved(&p, "notes/A", "private") && Watcher::idle(&p)));
     assert_eq!(src.read("notes/A"), "original");
 
-    let state = Watcher::records(&p).join("state.json");
-    let modified = || fs::metadata(&state).unwrap().modified().unwrap();
-    let before = modified();
     p.git(&["switch", "-q", "theirs"]);
-    assert!(wait_until(|| modified() != before && Watcher::idle(&p)));
     assert!(!notes.is_symlink());
     assert_eq!(p.read("notes/A"), "project");
     p.git(&["switch", "-q", "main"]);
@@ -412,15 +437,26 @@ fn watch_handles_sibling_sources_and_a_checkout_without_an_installed_hook() {
     p.folay(&["pull"]);
     src.write("A", "two");
 
-    // The triggers were added by hand, so git has no checkout hook yet.
-    p.local(&format!("{settings}pull = ['checkout', 'change']\n"));
+    // The trigger was added by hand, so git has no checkout hook yet.
+    p.local(&format!("{settings}pull = ['checkout']\n"));
     let _watcher = Watcher::start(&p, &[]);
+    assert_eq!(p.read("A"), "one");
     p.git(&["switch", "-qc", "feature"]);
-    let switched = wait_until(|| p.read("A") == "two");
+    assert!(wait_until(|| p.read("A") == "two" && Watcher::idle(&p)), "watch missed the checkout");
+    p.local(&format!("{settings}pull = ['change']\n"));
     src.write("A", "three");
-    let changed = wait_until(|| p.read("A") == "three");
-    assert!(switched, "watch missed the checkout");
-    assert!(changed, "watch missed an edit in a relative source");
+    assert!(wait_until(|| p.read("A") == "three"), "watch missed a new trigger");
+    src.write("A", "four");
+    assert!(wait_until(|| p.read("A") == "four"), "watch missed an edit in a relative source");
+    #[cfg(target_os = "linux")]
+    {
+        w.folder("new", &[("A", "five")]);
+        fs::rename(src.path(), w.path("old")).unwrap();
+        fs::rename(w.path("new"), src.path()).unwrap();
+        assert!(wait_until(|| p.read("A") == "five"), "watch missed a source that was replaced");
+        src.write("A", "six");
+        assert!(wait_until(|| p.read("A") == "six"), "watch missed an edit in a source that was replaced");
+    }
 }
 
 #[test]
@@ -429,7 +465,12 @@ fn watch_defaults_to_the_current_project_and_searches_only_explicit_parents() {
     let parent = w.folder("work", &[]);
     w.project("work/app");
     w.project("work/other");
+    w.project("work/group/nested");
 
+    assert_eq!(parent.folay(&["--dry-run", "watch", "."]), "Would watch no projects");
+    for name in ["app", "other", "group/nested"] {
+        parent.at(name).local("");
+    }
     let out = parent.folay(&["-C", "app", "--dry-run", "watch"]);
     assert!(out.contains("app (debounce") && !out.contains("other"), "{out}");
     for args in [&["--dry-run", "watch"][..], &["--dry-run", "service", "install"]] {
@@ -437,7 +478,11 @@ fn watch_defaults_to_the_current_project_and_searches_only_explicit_parents() {
         assert!(error.contains("projects"), "{error}");
     }
     let out = parent.folay(&["--dry-run", "watch", "."]);
-    assert!(out.contains("app (debounce") && out.contains("other (debounce"), "{out}");
+    assert!(["app", "other", "nested"].iter().all(|name| out.contains(&format!("{name} (debounce"))), "{out}");
+    let out = parent.folay(&["--dry-run", "watch", "*"]);
+    assert!(out.contains("app (debounce") && out.contains("other (debounce") && !out.contains("nested"), "{out}");
+    let out = parent.folay(&["--dry-run", "watch", "g*/**"]);
+    assert!(out.contains("nested (debounce") && !out.contains("app (debounce"), "{out}");
     let dry = parent.folay(&["--dry-run", "service", "install", "app", "other"]);
     assert!(dry.contains("app") && dry.contains("other"), "{dry}");
     parent.folay_fails(&["service", "remove", "app"]);
@@ -447,8 +492,9 @@ fn watch_defaults_to_the_current_project_and_searches_only_explicit_parents() {
 fn watch_projects_follow_config_environment_flags_and_explicit_paths() {
     let w = World::new();
     let p = w.project("base");
+    p.local("");
     for name in ["user", "env", "flag", "explicit"] {
-        w.project(name);
+        w.project(name).local("");
     }
     w.user_config("projects = ['../user']\n");
     let env = [("FOLAY_PROJECTS", std::ffi::OsStr::new("../env"))];
@@ -461,8 +507,6 @@ fn watch_projects_follow_config_environment_flags_and_explicit_paths() {
     assert!(from_flag.contains("flag (debounce") && !from_flag.contains("env (debounce"), "{from_flag}");
     let explicit = p.folay_env(&[&flags[..], &["../explicit"]].concat(), &env);
     assert!(explicit.contains("explicit (debounce") && !explicit.contains("flag (debounce"), "{explicit}");
-    let dry = p.folay_env(&["--dry-run", "service", "install"], &env);
-    assert!(dry.contains("../env"), "{dry}");
     let clear = p.folay_env(&["-c", "projects=[]", "--dry-run", "watch"], &env);
     assert!(clear.contains("base (debounce"), "{clear}");
     w.folder("home/config/folay", &[("zz.toml", "projects = []\n")]);
@@ -476,7 +520,10 @@ fn service_install_status_and_remove() {
     let p = w.project("app");
     // Always verify dry-run without touching the OS service manager.
     let dry = p.folay(&["--dry-run", "service", "install"]);
-    assert!(dry.contains("Would"), "{dry}");
+    assert!(dry.contains("Would add") && dry.contains("Would install"), "{dry}");
+    // The service reads the user config that it was installed with.
+    #[cfg(unix)]
+    assert!(dry.contains("XDG_CONFIG_HOME") && dry.contains(w.path("home/config").to_str().unwrap()), "{dry}");
 
     // On Linux, World isolates XDG_CONFIG_HOME and unsets DBUS/XDG_RUNTIME_DIR, so live unit creation is sandboxed.
     #[cfg(target_os = "linux")]
@@ -486,16 +533,43 @@ fn service_install_status_and_remove() {
         assert!(installed.contains("Installed"), "{installed}");
         let unit = w.path("home/config/systemd/user/folay.service");
         let text = fs::read_to_string(&unit).unwrap();
-        let root = p.path().canonicalize().unwrap();
-        assert!(text.contains(&format!(r#""-C" "{}" "watch""#, root.display())), "{text}");
-        p.folay(&["service", "install", "../a b", "../c%d", "../${HOME}"]);
-        let text = fs::read_to_string(&unit).unwrap();
-        assert!(text.contains(r#""../a b" "../c%%d" "../${HOME}""#), "{text}");
+        for line in ["KillMode=mixed", "Environment=\"PATH="] {
+            assert!(text.contains(line), "{text}");
+        }
+        assert!(text.lines().any(|line| line.starts_with("ExecStart=:\"/") && line.ends_with("\" watch")), "{text}");
         let status = p.folay(&["service", "status"]);
-        assert!(!status.contains("not installed"), "{status}");
+        assert!(status.starts_with("installed") && status.ends_with("/app"), "{status}");
         let removed = p.folay(&["service", "remove"]);
         assert!(removed.contains("Removed"), "{removed}");
-        assert_eq!(p.folay(&["service", "status"]), "not installed");
+        assert!(p.folay(&["service", "status"]).starts_with("not installed"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn projects_can_be_registered_one_after_the_other_while_the_watcher_runs() {
+    let w = World::new();
+    let layer = |p: &Dir| {
+        p.local("stack = ['mine']\n[layer.mine]\nfrom = '../../mine'\nplace = 'copy'\npush = ['change']\n");
+        p.folay(&["pull"]);
+    };
+    let mine = w.folder("mine", &[("A", "original"), ("B", "original")]);
+    let (first, second) = (w.project("home/first"), w.project("home/second"));
+    layer(&first);
+    layer(&second);
+    let config = w.folder("home/config/folay", &[("config.toml", "# mine\nprojects = [\n  '~/absent', # later\n]\n")]);
+    first.folay(&["service", "install", "."]);
+    let _watcher = Watcher::start(&first, &[]);
+    second.folay(&["service", "install", ".", "../first", "~/second"]);
+    assert_eq!(
+        config.read("config.toml"),
+        "# mine\nprojects = [\n  '~/absent', # later\n  \"~/first\",\n  \"~/second\",\n]\n"
+    );
+    let status = first.folay(&["service", "status"]);
+    assert!(["~/absent: no project", "/first", "/second"].iter().all(|text| status.contains(text)), "{status}");
+    for (p, path) in [(&first, "A"), (&second, "B")] {
+        p.write(path, "edited");
+        assert!(wait_until(|| mine.read(path) == "edited"), "watch did not send {path}");
     }
 }
 
@@ -515,4 +589,337 @@ fn watch_discovers_plain_parent_folder_and_pulls_on_local_source_change() {
     let _watcher = Watcher::start(&p, &[ws.to_str().unwrap()]);
     src.write("A", "v2\n");
     assert!(wait_until(|| p.read("A") == "v2\n"), "watch did not pull from local source on change");
+}
+
+#[cfg(unix)]
+fn hook(remote: &Dir, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    remote.replace("hooks/pre-receive", &format!("#!/bin/sh\n: > received\n{body}\n"));
+    fs::set_permissions(remote.path().join("hooks/pre-receive"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A project that sends each edit of `A` to a bare repository, which is returned as well.
+#[cfg(unix)]
+fn sending(w: &World, place: &str) -> (Dir, Dir) {
+    let url = w.remote("ov", &[("A", "initial\n")]);
+    let p = w.project("app");
+    p.local(&format!("stack = ['mine']\n[layer.mine]\nfrom = '{url}'\nplace = '{place}'\npush = ['change']\n"));
+    p.folay(&["pull"]);
+    (p, w.folder("ov.git", &[]))
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_sends_an_edit_made_before_it_started_and_repeats_a_failed_push() {
+    for place in ["copy", "symlink", "hardlink"] {
+        let w = World::new();
+        let (p, remote) = sending(&w, place);
+        let is_sent = |text: &str| wait_until(|| remote.git(&["show", "HEAD:A"]) == text);
+        p.write("A", "before\n");
+        let _watcher = Watcher::start(&p, &[]);
+        assert!(is_sent("before"), "{place}: an earlier edit was not sent");
+        p.write("A", "after\n");
+        assert!(is_sent("after"), "{place}: an edit was not sent");
+
+        hook(&remote, "exit 1");
+        p.write("A", "refused\n");
+        assert!(wait_until(|| remote.exists("received")), "{place}: the push never reached the remote");
+        fs::remove_file(remote.path().join("hooks/pre-receive")).unwrap();
+        assert!(is_sent("refused"), "{place}: the failed push was not repeated");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_lets_the_running_push_end_and_a_second_one_does_not() {
+    let w = World::new();
+    let (p, remote) = sending(&w, "copy");
+    w.user_config("isolate = true\n");
+    for (edit, is_patient) in [("first", true), ("second", false)] {
+        let mut watcher = Watcher::start(&p, &[]);
+        remote.write("pause", "");
+        let _ = fs::remove_file(remote.path().join("received"));
+        hook(&remote, "while test -f pause; do sleep 0.05; done");
+        p.write("A", edit);
+        assert!(wait_until(|| remote.exists("received")), "the push never reached the remote");
+        let processes = Command::new("ps").args(["-A", "-o", "args"]).output().unwrap();
+        let round = format!("-C {} sync --on change", p.path().canonicalize().unwrap().display());
+        assert!(String::from_utf8_lossy(&processes.stdout).contains(&round), "the round has no process of its own");
+
+        watcher.signal();
+        if is_patient {
+            assert!(watcher.0.try_wait().unwrap().is_none(), "the watcher left its round behind");
+            fs::remove_file(remote.path().join("pause")).unwrap();
+        }
+        let mut status = None;
+        let ended = wait_until(|| {
+            // Two signals that arrive together count as one.
+            if !is_patient {
+                watcher.signal();
+            }
+            status = watcher.0.try_wait().unwrap();
+            status.is_some()
+        });
+        assert!(ended, "the watcher did not end after the {edit} push");
+        assert_eq!(status.unwrap().success(), is_patient);
+        let _ = fs::remove_file(remote.path().join("pause"));
+        assert!(wait_until(|| remote.git(&["show", "HEAD:A"]) == edit && Watcher::idle(&p)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_ends_a_round_that_waits_for_a_remote() {
+    let w = World::new();
+    let (p, _) = sending(&w, "copy");
+    let (path, asked) = (
+        w.path_with_git("case \"$*\" in *fetch*) : > \"$ASKED\"; exec sleep 99;; esac; exec git \"$@\""),
+        w.path("asked"),
+    );
+    let env = [("PATH", path.as_os_str()), ("ASKED", asked.as_os_str())];
+    for isolate in [false, true] {
+        w.user_config(&format!("isolate = {isolate}\n"));
+        let mut watcher = Watcher::start_with(&p, &[], &env);
+        assert!(wait_until(|| asked.exists()));
+        watcher.signal();
+        assert!(wait_until(|| watcher.0.try_wait().unwrap().is_some_and(|status| status.success())), "{isolate}");
+        fs::remove_file(&asked).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_lets_sync_finish_its_project_and_start_no_other() {
+    let w = World::new();
+    let (p, remote) = sending(&w, "copy");
+    let other = w.project("other");
+    let mine = w.folder("mine", &[("B", "new")]);
+    other.local(&format!("stack = ['mine']\n[layer.mine]\nfrom = '{}'\n", mine.path().display()));
+    remote.write("pause", "");
+    hook(&remote, "while test -f pause; do sleep 0.05; done");
+    p.write("A", "edit");
+    let mut sync = Watcher(p.spawn_folay(&["sync", ".", "../other"], &[]));
+    assert!(wait_until(|| remote.exists("received")));
+    sync.signal();
+    thread::sleep(Duration::from_millis(300));
+    assert!(sync.0.try_wait().unwrap().is_none(), "the push was left behind");
+    fs::remove_file(remote.path().join("pause")).unwrap();
+    assert!(wait_until(|| sync.0.try_wait().unwrap().is_some()));
+    assert_eq!(remote.git(&["show", "HEAD:A"]), "edit");
+    assert!(w.folder("home", &[]).read("log").contains("other: folay was told to end"));
+    assert!(!other.exists("B"));
+}
+
+#[test]
+fn every_line_of_a_watcher_names_its_project() {
+    for isolate in [false, true] {
+        let w = World::new();
+        w.folder("mine", &[("NOTES", "text")]);
+        let projects = ["one", "two"].map(|name| w.project(name));
+        for p in &projects {
+            p.local("stack = ['mine', 'gone']\n[layer.mine]\nfrom = '../mine'\nplace = 'copy'\npull = ['change']\n");
+        }
+        w.user_config(&format!("isolate = {isolate}\nprojects = ['../one', '../two']\n"));
+        let _watcher = Watcher(projects[0].spawn_folay(&["watch"], &[]));
+        let log = || w.folder("home", &[]).read("log").replace('\\', "/");
+        let roots = projects.each_ref().map(|p| p.git(&["rev-parse", "--show-toplevel"]));
+        let is_said = |text: &str| roots.iter().all(|root| log().lines().any(|line| line == format!("{root}: {text}")));
+        assert!(wait_until(|| is_said("write NOTES")), "{}", log());
+        assert!(wait_until(|| roots.iter().all(|root| log().contains(&format!("{root}: gone:")))), "{}", log());
+        let is_named = |line: &str| roots.iter().any(|root| line.starts_with(&format!("{root}: ")));
+        assert!(log().lines().all(is_named), "{}", log());
+    }
+    let w = World::new();
+    w.folder("mine", &[("NOTES", "text")]);
+    let p = w.project("app");
+    p.local("stack = ['mine']\n[layer.mine]\nfrom = '../mine'\nplace = 'copy'\n");
+    assert_eq!(p.folay(&["sync"]), "write NOTES");
+}
+
+#[test]
+fn watch_finds_an_overlay_that_comes_later_or_is_made_anew() {
+    let w = World::new();
+    w.folder("mine", &[("A", "one")]);
+    let (p, later) = (w.project("app"), w.project("later"));
+    let settings = "stack = ['mine']\n[layer.mine]\nfrom = '../mine'\nplace = 'copy'\npull = ['change']\n";
+    let config = w.folder("home/config/folay", &[]);
+    // A change of the list lets the watcher look at once.
+    let look = || config.replace("user.toml", "projects = ['../app', '../later']\n");
+    look();
+    p.local(settings);
+    let _watcher = Watcher::start(&p, &[]);
+    let is_found = |p: &Dir| {
+        wait_until(|| {
+            look();
+            Watcher::is_locked(p, "watched")
+        })
+    };
+    later.local(settings);
+    assert!(is_found(&later), "the watcher does not see an overlay that came later");
+    assert!(wait_until(|| later.exists("A")));
+    // Windows does not remove a folder with an open file.
+    #[cfg(unix)]
+    {
+        fs::remove_dir_all(p.path().join(".git/folay")).unwrap();
+        p.local(settings);
+        assert!(is_found(&p), "the watcher holds a lock that nobody sees");
+    }
+}
+
+#[test]
+fn watch_places_the_layers_of_the_user_config_in_a_project_that_is_new() {
+    let w = World::new();
+    w.folder("mine", &[("A", "one")]);
+    let p = w.project("app");
+    w.user_config("stack = ['mine']\n[layer.mine]\nfrom = '../mine'\nplace = 'copy'\npull = ['change']\n");
+    let _watcher = Watcher(p.spawn_folay(&["watch"], &[]));
+    assert!(wait_until(|| p.exists("A")));
+}
+
+#[test]
+fn watch_releases_the_last_project_when_the_list_is_emptied() {
+    let w = World::new();
+    let home = w.folder("home", &[]);
+    let p = w.project("app");
+    p.local("");
+    w.user_config("projects = ['../app']\n");
+    let _watcher = Watcher(home.spawn_folay(&["watch"], &[]));
+    assert!(wait_until(|| Watcher::is_locked(&p, "watched")));
+    home.replace("config/folay/user.toml", "projects = []\n");
+    assert!(wait_until(|| !Watcher::is_locked(&p, "watched")));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_commit_hook_tells_the_watcher_about_a_detached_commit() {
+    let w = World::new();
+    let mine = w.folder("mine", &[("A", "one")]);
+    let p = w.project("app");
+    p.local("stack = ['mine']\n[layer.mine]\nfrom = '../mine'\nplace = 'copy'\npush = ['commit']\n");
+    p.folay(&["pull"]);
+    p.git(&["switch", "-q", "--detach"]);
+    let _watcher = Watcher::start(&p, &[]);
+    p.write("A", "edited");
+    assert!(wait_until(|| Watcher::saved(&p, "A", "edited")));
+    assert_eq!(mine.read("A"), "one");
+    p.git(&["commit", "--allow-empty", "-qm", "detached"]);
+    assert!(wait_until(|| mine.read("A") == "edited"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_commit_counts_although_the_branch_changed_before_the_watcher_looked() {
+    let w = World::new();
+    let mine = w.folder("mine", &[("A", "one")]);
+    let p = w.project("app");
+    p.local("stack = ['mine']\n[layer.mine]\nfrom = '../mine'\nplace = 'copy'\npush = ['commit']\n");
+    p.folay(&["pull"]);
+    let path = w.path_with_git(
+        "case \"$*\" in 'symbolic-ref -q HEAD') while test -e \"$PAUSE\"; do sleep 0.02; done;; esac; exec git \"$@\"",
+    );
+    let pause = w.path("pause");
+    let _watcher = Watcher::start_with(&p, &[], &[("PATH", &path), ("PAUSE", pause.as_os_str())]);
+    p.write("A", "edited");
+    assert!(wait_until(|| Watcher::saved(&p, "A", "edited")));
+    fs::write(&pause, "").unwrap();
+    p.git(&["commit", "--allow-empty", "-qm", "project"]);
+    p.git(&["switch", "-qc", "other"]);
+    fs::remove_file(&pause).unwrap();
+    assert!(wait_until(|| mine.read("A") == "edited"), "the commit was lost");
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_ignores_files_outside_the_overlay_and_finds_new_folders_of_it() {
+    let w = World::new();
+    w.folder("mine", &[("A", "original"), ("B", "original")]);
+    let p = w.project("app");
+    p.local("stack = ['mine']\n[layer.mine]\nfrom = '../mine'\nplace = 'copy'\n[paths]\n'**/NOTES' = true\n");
+    p.folay(&["pull"]);
+    fs::remove_file(p.path().join("B")).unwrap();
+    // Every round lists what the project tracks, and this git counts that.
+    let log = w.path("count");
+    let path = w.path_with_git("case \"$*\" in *--stage*) echo >> \"$COUNT\";; esac; exec git \"$@\"");
+    let _watcher = Watcher::start_with(&p, &[], &[("PATH", &path), ("COUNT", log.as_os_str())]);
+    let count = || fs::metadata(&log).map_or(0, |meta| meta.len());
+    let mut before = 0;
+    assert!(wait_until(|| {
+        thread::sleep(Duration::from_millis(400));
+        before == std::mem::replace(&mut before, count()) && before > 0
+    }));
+    let start = Instant::now();
+    // A round would start every half second, and one on another occasion does not count.
+    for number in 0.. {
+        p.write(&format!("target/{}/{number}", number % 50), "object");
+        if start.elapsed() > Duration::from_secs(2) {
+            break;
+        }
+    }
+    assert!(count() <= before + 1, "build output started rounds");
+
+    p.write("A", "edited");
+    assert!(wait_until(|| Watcher::saved(&p, "A", "edited")));
+    assert!(!p.exists("B"), "saving put back a file that was deleted");
+    let away = w.folder("away", &[("deep/NOTES", "moved")]);
+    fs::rename(away.path(), p.path().join("target/away")).unwrap();
+    assert!(wait_until(|| Watcher::saved(&p, "target/away/deep/NOTES", "moved")), "a moved folder was not seen");
+    p.write(".gitignore", "!/A\n");
+    assert!(wait_until(|| p.exists(".git/info/attributes")), "a file that .gitignore shows to git has no filter");
+}
+
+#[test]
+fn sync_runs_the_layers_of_a_trigger_or_all_and_goes_on_after_a_failure() {
+    let w = World::new();
+    let mine = w.folder("mine", &[("A", "1"), ("B", "1")]);
+    let (p, broken) = (w.project("work/app"), w.project("work/broken"));
+    let settings = "stack = ['mine']\n[layer.mine]\nfrom = '../../mine'\nplace = 'copy'\npull = ['90m']\n";
+    p.local(settings);
+    p.folay(&["pull"]);
+    mine.write("A", "2");
+    p.write("B", "edited");
+    for on in [&["--on"][..], &["--on", "change"]] {
+        p.folay(&[&["sync"], on].concat());
+        assert!(Watcher::saved(&p, "B", "edited"));
+        assert_eq!(p.read("A"), "1", "{on:?} pulled");
+    }
+    let dry = p.folay(&["--dry-run", "sync"]);
+    assert!(dry.contains("would get") && dry.contains('A'), "{dry}");
+    p.folay(&["sync", "--on", "change", "--on", "1h30m"]);
+    assert_eq!((p.read("A").as_str(), mine.read("B").as_str()), ("2", "1"));
+
+    broken.local("stack = ['absent']\n");
+    let plain = w.project("work/plain");
+    w.user_config(&format!("projects = ['{}']\n", w.path("work").display()));
+    let home = w.folder("home", &[]);
+    let error = home.folay_fails(&["sync"]);
+    assert!(error.contains("broken: absent") && !error.contains("app:"), "{error}");
+    w.user_config("projects = ['../work/plain']\n");
+    home.folay(&["sync"]);
+    assert!(!plain.exists(".git/folay"));
+    assert_eq!(mine.read("B"), "edited");
+    assert!(p.folay_fails(&["sync", "--on", "never"]).contains("not a trigger"));
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_asks_once_for_projects_sharing_a_checkout() {
+    let w = World::new();
+    let url = w.remote("ov", &[("a/A", "one"), ("b/B", "two")]);
+    let mine = w.checkout(&url, "mine");
+    for name in ["a", "b"] {
+        let p = w.project(name);
+        p.local(&format!("stack = ['mine']\n[layer.mine]\nfrom = '../mine'\ndir = '{name}'\n"));
+        p.folay(&["pull"]);
+    }
+    let path = w.path_with_git("case \" $* \" in *' fetch '*) echo >> \"$COUNT\";; esac; exec git \"$@\"");
+    let count = w.path("count");
+    let env = [("PATH", path.as_os_str()), ("COUNT", count.as_os_str())];
+    let home = w.folder("home", &[]);
+    let args = ["sync", "../a", "../b"];
+    home.folay_env(&args, &env);
+    assert_eq!(fs::read(&count).unwrap(), b"\n");
+    mine.git(&["remote", "set-url", "origin", "../missing"]);
+    assert!(!home.spawn_folay(&args, &env).wait().unwrap().success());
+    assert_eq!(fs::read(count).unwrap(), b"\n\n");
 }

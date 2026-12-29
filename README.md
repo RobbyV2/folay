@@ -25,9 +25,24 @@ folay clone git@company:overlays/some-project.git    # goes beneath yours
 folay config 'paths."docs/"' '["some-project"]'      # its docs only, and edits go back to it
 folay env --as sh                                    # print resolved [env] without writing to disk
 folay get .env                                       # print a file or template without placing it
-folay watch                                          # save edits locally and run automatic triggers
-folay service install                                # register folay watch for the current user
+folay sync                                           # pull and push once without prompts
 folay status
 ```
+
+## Sync across devices
+
+Set the triggers once in your layer. Replace `overlays` with its name from `folay status`.
+
+```sh
+folay config layer.overlays.pull '["change"]'
+folay config layer.overlays.push '["change"]'
+folay push overlays
+```
+
+On each device, clone the same layer, review its settings with `folay accept` and run `folay service install .` in the project. One user service watches all registered projects. For a foreground session, run `folay watch .`.
+
+The watcher sends edits after a short pause and checks the remote about once a minute. For a different pace on one device, use `folay config --to local layer.overlays.pull '["15m"]'`. Run `folay sync` for an immediate round. Use `folay rm` to send deletions.
+
+Folay merges independent edits. When edits overlap, `folay status` names the file. Run `folay pull`, resolve the marked lines and run `folay push`.
 
 Run `folay --help` to see all commands, and run `folay config --origin` to show every setting and where it comes from.

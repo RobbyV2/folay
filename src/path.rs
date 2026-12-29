@@ -1,11 +1,14 @@
+use std::collections::BTreeSet;
 use std::fmt;
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 
-/// A path below the project root, with `/` between its parts. It cannot lead out of the project or into a `.git` folder.
+/// A path below the project root, with `/` between its parts. It cannot lead out of the project or into a `.git` folder,
+/// and no listing can have what [`RelPath::beside`] names.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct RelPath(String);
@@ -27,11 +30,35 @@ impl RelPath {
 
     /// The folders on the way to this path, from the outermost.
     pub fn folders(&self) -> impl Iterator<Item = Self> + '_ {
-        self.0.match_indices('/').filter_map(|(end, _)| Some(Self(self.0.get(..end)?.to_owned())))
+        self.above().map(|folder| Self(folder.to_owned()))
+    }
+
+    /// The names of [`RelPath::folders`], for looking them up.
+    pub fn above(&self) -> impl DoubleEndedIterator<Item = &str> {
+        self.0.match_indices('/').filter_map(|(end, _)| self.0.get(..end))
+    }
+
+    /// Those of `files` that cannot be beside this one, since a file and a folder cannot have one name.
+    pub fn misfits<'a>(&self, files: &'a BTreeSet<Self>) -> impl Iterator<Item = &'a Self> {
+        let folder = format!("{}/", self.0);
+        let inside = files.range::<str, _>((Bound::Included(folder.as_str()), Bound::Unbounded));
+        let inside: Vec<_> = inside.take_while(|path| path.0.starts_with(&folder)).collect();
+        self.above().filter_map(|above| files.get(above)).collect::<Vec<_>>().into_iter().chain(inside)
+    }
+
+    /// Whether the path or a folder above it is among those that `named` knows.
+    pub fn is_within(&self, named: impl Fn(&str) -> bool) -> bool {
+        named(&self.0) || self.above().any(named)
     }
 
     pub fn folded(&self) -> Self {
         Self(self.0.to_ascii_lowercase())
+    }
+
+    /// Where the file of this path is while another takes its place.
+    pub fn beside(&self) -> Self {
+        let (folder, name) = self.0.split_at(self.0.rfind('/').map_or(0, |end| end + 1));
+        Self(format!("{folder}.{name}{BESIDE}"))
     }
 
     pub fn is_below(&self, folder: &Self) -> bool {
@@ -43,7 +70,11 @@ impl RelPath {
     }
 
     pub fn join_to(&self, root: &Path) -> PathBuf {
-        self.0.split('/').fold(root.to_owned(), |path, part| path.join(part))
+        if cfg!(windows) {
+            self.0.split('/').fold(root.to_owned(), |path, part| path.join(part))
+        } else {
+            root.join(&self.0)
+        }
     }
 
     /// Whether a symlink placed at `self` pointing to `target` stays inside the project and never enters `.git`.
@@ -88,6 +119,12 @@ impl RelPath {
     }
 }
 
+impl std::borrow::Borrow<str> for RelPath {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl TryFrom<String> for RelPath {
     type Error = anyhow::Error;
 
@@ -95,6 +132,8 @@ impl TryFrom<String> for RelPath {
         Self::parse(&text)
     }
 }
+
+const BESIDE: &str = ".folay~";
 
 /// Windows ignores dots and spaces at the end of a name, knows `.git` as `git~1`, and treats `name:stream` as `name`.
 fn is_ordinary(part: &str) -> bool {
@@ -104,6 +143,7 @@ fn is_ordinary(part: &str) -> bool {
         && !name.is_empty()
         && !name.eq_ignore_ascii_case(".git")
         && !name.eq_ignore_ascii_case("git~1")
+        && !name.ends_with(BESIDE)
 }
 
 impl fmt::Display for RelPath {
@@ -219,6 +259,7 @@ mod tests {
             "C:/a",
             "a\\b",
             "a\nb",
+            RelPath::parse("a/b").unwrap().beside().as_str(),
         ] {
             assert!(RelPath::parse(bad).is_err(), "{bad}");
         }

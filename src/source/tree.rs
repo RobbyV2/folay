@@ -1,15 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use super::folder::Folder;
-use super::history::{AsideTarget, ConflictRules, History, Kind, Origin, PullMode, PullOutcome, Pushed, UpstreamFork};
-use super::{Edits, Source};
-use crate::config::Conflict;
-use crate::files::Content;
+use super::history::{AsideTarget, History, Kind, Origin, Pushed, UpstreamFork};
+use super::{Edits, Failed, Source};
+use crate::files::{Content, Hash};
 use crate::git::{Git, Repo};
 use crate::path::{Pattern, RelPath};
 use crate::state::Edited;
@@ -19,6 +17,8 @@ pub struct Tree {
     history: History,
     folder: Folder,
     origin: Option<Origin>,
+    /// The links in the index, where git writes them as text files.
+    links: OnceLock<BTreeMap<RelPath, Content>>,
 }
 
 impl Tree {
@@ -33,36 +33,38 @@ impl Tree {
     ) -> Self {
         let folder = Folder::new(repo.work_tree.clone(), dir.as_ref());
         let kind = if origin.is_some() { Kind::Own } else { Kind::Checkout };
-        Self { history: History::new(git, repo, dir, kind, upstream_fork, aside), folder, origin }
-    }
-
-    /// Clones into a folder beside the final one, so that a clone is there completely or not at all.
-    fn clone_from(&self, origin: &Origin, to: &Path) -> Result<()> {
-        eprintln!("Cloning {}", origin.address);
-        let part = to.with_extension("part");
-        if part.exists() {
-            fs::remove_dir_all(&part)?;
+        Self {
+            history: History::new(git, repo, dir, kind, upstream_fork, aside),
+            folder,
+            origin,
+            links: OnceLock::new(),
         }
-        fs::create_dir_all(&part)?;
-        let repo = Repo { work_tree: part.clone(), ..self.history.repo.clone() };
-        let history = History::new(
-            self.history.git.clone(),
-            repo,
-            self.history.dir.clone(),
-            Kind::Own,
-            None,
-            self.history.aside.clone(),
-        );
-        history.run(&["init", "-q"])?;
-        history.follow(origin)?;
-        self.check_out(&history)?;
-        fs::rename(&part, to).with_context(|| format!("cannot create {}", to.display()))
     }
 
-    /// Has the layer's folder, and nothing else, in the working folder.
+    /// What edits are filed under. A rebase leaves the branch only for as long as it takes.
+    pub fn branch(&self) -> Result<String> {
+        let branch = match self.history.ask(&["symbolic-ref", "-q", "HEAD"])? {
+            Some(branch) => Some(branch),
+            None => self.history.rebased_branch()?,
+        };
+        branch.map_or_else(|| crate::git::text(&self.history.run(&["rev-parse", "--verify", "HEAD"])?), Ok)
+    }
+
+    fn links(&self) -> Result<&BTreeMap<RelPath, Content>> {
+        if let Some(links) = self.links.get() {
+            return Ok(links);
+        }
+        let entries = if self.history.lacks_links()? { self.history.entries(None)? } else { BTreeMap::new() };
+        let links = self.history.blobs(entries.iter().filter(|(_, (mode, _))| mode == "120000"))?;
+        Ok(self.links.get_or_init(|| links))
+    }
+
+    /// Has the layer's folder, and nothing else, in the working folder. Git marks what is not there in its index, which it
+    /// writes last.
     fn check_out(&self, history: &History) -> Result<()> {
         let wanted = self.history.dir.clone().map_or("/*".to_owned(), |dir| Pattern::Folder(dir).git_line()) + "\n";
-        if history.set_patterns(&wanted)? && history.is_born()? {
+        if (history.set_patterns(&wanted)? || !history.masked()?.is_empty()) && history.is_born()? {
+            history.load_missing("HEAD")?;
             history.run(&["read-tree", "-m", "-u", "HEAD"])?;
         }
         Ok(())
@@ -70,48 +72,50 @@ impl Tree {
 }
 
 impl Source for Tree {
-    fn prepare(&self) -> Result<()> {
+    fn prepare(&self, to: Option<&Path>) -> Result<()> {
         let Some(origin) = &self.origin else { return Ok(()) };
-        let clone = &self.history.repo.work_tree;
+        let clone = to.unwrap_or(&self.history.repo.work_tree);
         if origin.is_kept_in(&self.history, clone)? {
             return self.check_out(&self.history);
         }
-        self.clone_from(origin, clone)
+        origin.clone_to(clone, &self.history, |history| self.check_out(history))
     }
 
     fn files(&self) -> Result<BTreeSet<RelPath>> {
-        let known = self.history.paths(&["ls-files", "-z", "-c", "-o", "--exclude-standard"])?;
-        let gone = self.history.paths(&["ls-files", "-z", "-d"])?;
-        Ok(&known - &gone)
+        self.history.files()
     }
 
     fn read(&self, path: &RelPath) -> Result<Option<Content>> {
-        self.folder.read(path)
+        let there = self.folder.read(path)?;
+        match (self.links()?.get(path), &there) {
+            (Some(link @ Content::Link(target)), Some(Content::File { bytes, .. }))
+                if *bytes == target.as_os_str().as_encoded_bytes() =>
+            {
+                self.folder.checked(path, Some(link.clone()))
+            }
+            _ => Ok(there),
+        }
+    }
+
+    fn has_stand_in(&self, path: &RelPath) -> Result<bool> {
+        Ok(self.links()?.contains_key(path))
     }
 
     fn root(&self) -> Option<&Path> {
         self.folder.root()
     }
 
-    fn take(&self, edits: &Edits) -> Result<()> {
+    fn take(&self, edits: &Edits, seen: &[Option<Hash>]) -> Result<Failed> {
         if edits.is_empty() {
-            return Ok(());
+            return Ok(Failed::new());
         }
-        self.folder.take(edits)?;
+        let failed = self.folder.put(edits, seen, |files, path, new, seen| {
+            files.swap(path, new, || Ok(self.read(path)?.as_ref().map(Content::hash).as_ref() == seen))
+        })?;
         // An ignore rule of the user or of the repository could hide them from git otherwise.
-        let changed = edits.iter().filter(|(_, edited)| *edited != Edited::Gone).map(|(path, _)| path.clone());
-        self.history.make_known(&changed.collect())
-    }
-
-    fn pull(
-        &self,
-        _: &Edits,
-        conflict: Conflict,
-        path_conflicts: &BTreeMap<RelPath, Conflict>,
-        mode: PullMode,
-    ) -> Result<PullOutcome> {
-        let rules = ConflictRules { default: conflict, per_path: path_conflicts };
-        self.history.pull(&self.history.new_paths()?, rules, mode)
+        let changed = edits.iter().filter(|(path, edited)| *edited != Edited::Gone && !failed.contains_key(path));
+        self.history.make_known(&changed.map(|(path, _)| path.clone()).collect())?;
+        Ok(failed)
     }
 
     fn push(
@@ -119,13 +123,13 @@ impl Source for Tree {
         _: &Edits,
         message: Option<&str>,
         trailers: &[String],
-        conflict: Conflict,
-        path_conflicts: &BTreeMap<RelPath, Conflict>,
-        mode: PullMode,
+        chosen: &mut Option<BTreeSet<RelPath>>,
     ) -> Result<Pushed> {
-        let stage = || self.history.run(&["add", "-A", "--", &self.history.scope()]).map(drop);
-        let rules = ConflictRules { default: conflict, per_path: path_conflicts };
-        self.history.push(false, message, trailers, rules, mode, &stage)
+        self.history.push(false, message, trailers, chosen, &|index, only| self.history.stage(index, only))
+    }
+
+    fn stage(&self, _: &Edits, chosen: Option<&BTreeSet<RelPath>>) -> Result<()> {
+        self.history.stage(&self.history.repo, chosen)
     }
 
     fn history(&self) -> Option<&History> {

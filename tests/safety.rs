@@ -25,7 +25,8 @@ fn one_path_that_cannot_be_written_does_not_hide_later_edits() {
     let w = World::new();
     let p = w.project("app");
     p.write("docs", "a file where the layer has a folder");
-    let mine = w.folder("mine", &[("A", "v1"), ("docs/a", "1"), ("z", "1")]);
+    p.write("list/own", "a folder where the layer has a file");
+    let mine = w.folder("mine", &[("A", "v1"), ("docs/a", "1"), ("list", "1"), ("z", "1")]);
     assert!(p.folay_fails(&["clone", text(&mine), "--place", "copy"]).contains("docs/a"));
     assert_eq!((p.read("A").as_str(), p.read("z").as_str()), ("v1", "1"));
     p.write("A", "my edit");
@@ -34,6 +35,9 @@ fn one_path_that_cannot_be_written_does_not_hide_later_edits() {
     mine.write("z", "2");
     p.folay_fails(&["pull"]);
     assert_eq!(p.read("z"), "2");
+    for path in ["docs/a", "list"] {
+        assert_eq!(p.status().of(path, "marks"), json!(["missing"]), "{path}");
+    }
 }
 
 #[cfg(unix)]
@@ -360,9 +364,10 @@ fn edits_merge_with_a_checkout_that_changed_meanwhile() {
     p.folay(&["config", "paths.B", "true"]);
     q.folay(&["config", "paths.C", "true"]);
     p.folay(&["push"]);
-    q.folay_fails(&["push"]);
-    assert!(c.read("both/folay.toml").contains("B = true"));
-    assert!(q.read("folay.toml").contains("B = true") && q.read("folay.toml").contains("C = true"));
+    q.folay(&["push"]);
+    for text in [c.read("both/folay.toml"), q.read("folay.toml")] {
+        assert!(text.contains("B = true") && text.contains("C = true"), "{text}");
+    }
 }
 
 #[test]
@@ -408,18 +413,19 @@ fn a_clone_with_work_that_is_nowhere_else_is_kept() {
 }
 
 #[test]
-fn a_stash_is_only_dropped_by_the_run_that_made_it() {
+fn a_stash_of_the_user_survives_pulls_and_pushes() {
     let w = World::new();
-    let url = w.remote("mine", &[("A", "1\n"), ("B", "1")]);
+    let url = w.remote("mine", &[("A", "1\n"), ("B", "1\n")]);
     let p = w.project("app");
     p.folay(&["clone", &url]);
-    let c = w.checkout(&url, "c");
-    c.write("A", "one\n");
-    c.publish("one");
     p.write("A", "eins\n");
+    p.folay(&["git", "stash"]);
+    let c = w.checkout(&url, "c");
+    c.write("B", "one\n");
+    c.publish("one");
+    p.write("B", "eins\n");
     p.folay_fails(&["pull"]);
-    p.folay(&["git", "reset", "-q", "--hard"]);
-    p.write("B", "2");
+    p.write("B", "2\n");
     p.folay(&["push"]);
     assert!(p.folay(&["git", "stash", "show", "-p"]).contains("eins"));
 }
@@ -606,6 +612,40 @@ fn settings_that_arrive_broken_stay_an_offer() {
     assert!(p.folay_fails(&["pull"]).contains("nobody"));
     p.folay(&["rm", "--layer", "nobody"]);
     p.folay(&["push"]);
+}
+
+#[test]
+fn a_rule_whose_file_left_its_layer_stops_nothing_else() {
+    let w = World::new();
+    let url =
+        w.remote("mine", &[("X", "{{ project }}"), ("folay.toml", "[paths]\nX = { template = true }\n"), ("A", "1")]);
+    let (p, other) = (w.project("app"), w.checkout(&url, "other"));
+    p.folay(&["clone", &url, "--accept", "auto"]);
+    other.git(&["rm", "-q", "X"]);
+    other.publish("without X");
+    p.write("A", "2");
+    for args in [&["pull"][..], &["push"], &["pull"]] {
+        assert!(p.folay_fails(args).starts_with("folay: X: `template = true` requires a layer"), "{args:?}");
+    }
+    other.git(&["pull", "-q"]);
+    assert_eq!(other.read("A"), "2");
+    other.write("B", "1");
+    other.publish("B");
+    assert!(p.folay_fails(&["pull"]).contains("X:"));
+    assert_eq!((p.read("B").as_str(), p.read("X").as_str()), ("1", "app"));
+    assert_eq!(p.git(&["status", "--porcelain"]), "");
+    assert!(p.folay(&["status"]).contains("X: `template = true` requires a layer"));
+    assert!(p.folay(&["status", "X"]).contains("X: `template = true` requires a layer"));
+    // The file can come back, or the rule can go.
+    other.write("X", "again {{ project }}");
+    other.publish("X");
+    p.folay(&["pull"]);
+    assert_eq!(p.read("X"), "again app");
+    other.git(&["rm", "-q", "X"]);
+    other.publish("without X");
+    p.folay_fails(&["pull"]);
+    p.folay(&["config", "--to", "local", "paths.X", "false"]);
+    p.folay(&["pull"]);
 }
 
 #[test]
@@ -861,4 +901,190 @@ fn an_edit_does_not_move_onto_another_edit() {
     p.folay(&["status"]);
     p.folay(&["config", "paths.\"d/A\"", "[\"mine\"]"]);
     assert_eq!(p.read("d/A"), "latest");
+}
+
+/// As a run that is killed leaves them, together with what the test does to them.
+fn change_state(p: &Dir, change: impl FnOnce(&mut serde_json::Value)) {
+    let mut state = serde_json::from_str(&p.read(".git/folay/state.json")).unwrap();
+    change(&mut state);
+    p.write(".git/folay/state.json", &state.to_string());
+}
+
+#[test]
+fn no_save_is_lost_while_folay_works() {
+    for place in ["symlink", "hardlink", "copy"] {
+        let (_w, p, mine) = one(&[("notes/log", "")], place);
+        let mut text = String::new();
+        std::thread::scope(|scope| {
+            let saves = scope.spawn(|| {
+                for number in 0..120 {
+                    let there = std::iter::repeat_with(|| fs::read_to_string(p.path().join("notes/log")));
+                    text = format!("{}{number}\n", there.flatten().next().unwrap());
+                    p.replace("notes/log", &text);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            });
+            while !saves.is_finished() {
+                p.spawn_folay(&["push"], &[]).wait().unwrap();
+            }
+        });
+        p.folay(&["push"]);
+        assert_eq!(text.lines().count(), 120, "{place}");
+        assert_eq!((mine.read("notes/log"), p.read("notes/log")), (text.clone(), text), "{place}");
+        assert!(!p.exists(".git/folay/set-aside"), "{place}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_that_keeps_its_file_open_writes_on_in_the_layer() {
+    use std::io::Write;
+    for place in ["symlink", "hardlink"] {
+        let (_w, p, mine) = one(&[("notes/A", "1")], place);
+        p.folay(&["add", "notes"]);
+        let mut log = fs::File::create(p.path().join("notes/log")).unwrap();
+        writeln!(log, "first").unwrap();
+        p.folay(&["push"]);
+        writeln!(log, "second").unwrap();
+        assert_eq!((mine.read("notes/log"), p.read("notes/log")), ("first\nsecond\n".into(), "first\nsecond\n".into()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_with_nothing_to_do_does_not_write_the_record() {
+    let (_w, p, _) = one(&[("A", "1")], "copy");
+    std::thread::sleep(std::time::Duration::from_millis(3100));
+    p.folay(&["pull"]);
+    let record = || std::os::unix::fs::MetadataExt::ino(&fs::metadata(p.path().join(".git/folay/state.json")).unwrap());
+    let before = record();
+    p.folay(&["pull"]);
+    p.folay(&["status"]);
+    assert_eq!(record(), before);
+}
+
+#[test]
+fn an_edit_cut_off_in_its_layer_is_not_a_version() {
+    let (_w, p, mine) = one(&[("A", "1\n2\n3\n")], "copy");
+    p.write("A", "1\nedit\n3\n");
+    p.folay(&["status"]);
+    change_state(&p, |state| {
+        let holder = state["saved"].as_object().unwrap().keys().next().unwrap().clone();
+        state["giving"] = json!({ holder: { "A": [] } });
+    });
+    mine.write("A", "1\ned");
+    p.write("A", "1\nedit again\n3\n");
+    p.folay(&["push"]);
+    assert_eq!((mine.read("A").as_str(), p.read("A").as_str()), ("1\nedit again\n3\n", "1\nedit again\n3\n"));
+    assert!(!p.exists(".git/folay/set-aside"));
+}
+
+#[test]
+fn an_edit_that_arrived_before_a_kill_is_not_the_work_of_others() {
+    let (_w, p, mine) = one(&[("A", "1\n")], "copy");
+    p.write("A", "1\n2\n");
+    p.folay(&["status"]);
+    let state = p.read(".git/folay/state.json");
+    let saved: serde_json::Value = serde_json::from_str(&state).unwrap();
+    let saved = format!(".git/folay/saved/{}/A", saved["saved"].as_object().unwrap().keys().next().unwrap());
+    p.folay(&["push"]);
+    p.write(".git/folay/state.json", &state);
+    p.write(&saved, "1\n2\n");
+    p.write("A", "1\n2\n3\n");
+    p.folay(&["push"]);
+    assert_eq!((mine.read("A").as_str(), p.read("A").as_str()), ("1\n2\n3\n", "1\n2\n3\n"));
+    assert!(!p.exists(".git/folay/set-aside"));
+}
+
+#[test]
+fn what_a_killed_run_took_away_comes_back() {
+    let (_w, p, mine) = one(&[("notes/A", "1")], "copy");
+    p.folay(&["add", "notes"]);
+    change_state(&p, |state| state["placed"]["notes/A"]["writing"] = json!(true));
+    p.write("notes/A", "saved a moment before");
+    fs::rename(p.path().join("notes/A"), p.path().join("notes/.A.folay~")).unwrap();
+    p.folay(&["push"]);
+    assert_eq!(
+        (mine.read("notes/A").as_str(), p.read("notes/A").as_str()),
+        ("saved a moment before", "saved a moment before")
+    );
+    assert!(!p.exists("notes/.A.folay~") && !mine.exists("notes/.A.folay~"));
+
+    fs::remove_file(p.path().join("notes/A")).unwrap();
+    p.write("notes/..A.folay~.folay~", "the beginning of");
+    p.folay(&["pull"]);
+    assert_eq!(p.read("notes/A"), "saved a moment before");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_in_the_place_of_a_link_is_a_file_where_git_has_no_links() {
+    let w = World::new();
+    let url = w.remote("mine", &[("app/CLAUDE.md", "rules")]);
+    let first = w.checkout(&url, "first");
+    for link in ["AGENTS.md", "OTHER.md"] {
+        std::os::unix::fs::symlink("CLAUDE.md", first.path().join("app").join(link)).unwrap();
+    }
+    first.publish("links");
+    w.folder("home", &[]).git(&["config", "--global", "core.symlinks", "false"]);
+    for (number, from) in [url.as_str(), text(&w.checkout(&url, "overlays"))].iter().enumerate() {
+        let p = w.project(&format!("{number}/app"));
+        p.folay(&["clone", from, "--name", "mine", "--dir", "{{ project }}"]);
+        assert_eq!(fs::read_link(p.path().join("AGENTS.md")).unwrap().to_str(), Some("CLAUDE.md"));
+        assert_eq!(p.status().of("AGENTS.md", "marks"), json!([]));
+        p.replace("AGENTS.md", &format!("text {number}"));
+        p.folay(&["push"]);
+        let tree = w.checkout(&url, &format!("after-{number}")).git(&["ls-tree", "HEAD:app"]);
+        let mode = |name| tree.lines().find(|line| line.ends_with(name)).unwrap().split(' ').next().unwrap();
+        assert_eq!((mode("AGENTS.md"), mode("OTHER.md")), ("100644", "120000"));
+        first.git(&["pull", "-q"]);
+        fs::remove_file(first.path().join("app/AGENTS.md")).unwrap();
+        std::os::unix::fs::symlink("CLAUDE.md", first.path().join("app/AGENTS.md")).unwrap();
+        first.git(&["-c", "core.symlinks=true", "commit", "-qam", "a link again"]);
+        first.git(&["push", "-q"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_git_writes_during_a_run_is_not_an_edit() {
+    let (w, p, mine) = one(&[("NOTES", "layer")], "copy");
+    p.git(&["switch", "-qc", "theirs"]);
+    for (name, text) in [("NOTES", "teammate"), ("new/file", "teammate")] {
+        p.write(name, text);
+        p.git(&["add", "-f", name]);
+    }
+    p.git(&["commit", "-qm", "theirs"]);
+    p.git(&["switch", "-q", "main"]);
+    p.folay(&["config", "paths.\"new/\"", "true"]);
+    p.folay(&["pull"]);
+    p.write("NOTES", "edited");
+    p.folay(&["status"]);
+
+    // This git switches the branch once it has listed what the project tracks.
+    let path = w.path_with_git(
+        "git \"$@\" || exit\n\
+         case \"$*\" in *--stage*) mkdir \"$ONCE\" 2>&- && exec git switch -q theirs;; esac; exit 0",
+    );
+    p.folay_env(&["push"], &[("PATH", &path), ("ONCE", w.path("once").as_os_str())]);
+    assert!(w.path("once").exists());
+    assert_eq!((p.read("NOTES").as_str(), mine.exists("new/file")), ("teammate", false));
+    p.git(&["switch", "-q", "main"]);
+    p.folay(&["pull"]);
+    assert_eq!(p.read("NOTES"), "edited");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_that_never_began_does_not_hide_the_next_edit() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_w, p, mine) = one(&[("A", "one\ntwo\nthree\n")], "copy");
+    let file = p.path().join("A");
+    fs::set_permissions(&file, PermissionsExt::from_mode(0o444)).unwrap();
+    mine.write("A", "one\ntwo\nthree\nfour\n");
+    assert!(p.folay_fails(&["pull"]).contains('A'));
+    fs::set_permissions(&file, PermissionsExt::from_mode(0o644)).unwrap();
+    p.write("A", "one\ntwo\n");
+    p.folay(&["push"]);
+    assert_eq!(p.read(".git/folay/set-aside/mine/A"), "one\ntwo\n");
 }

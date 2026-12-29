@@ -3,8 +3,9 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::auto::{HookEvent, ServiceAction};
+use crate::config::{GitEvent, Trigger};
 use crate::env::EnvFormat;
+use crate::service::ServiceAction;
 
 /// Place files from other sources into a project without its git seeing them
 #[derive(Parser)]
@@ -50,14 +51,34 @@ pub enum Command {
     /// Started by a git hook for automatic pull and push
     #[command(hide = true)]
     Hook {
-        event: HookEvent,
+        event: GitEvent,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
 
-    /// Watch projects for edits and intervals, saving edits locally and syncing configured layers
+    /// Pull and push once without asking anything. A clash holds back its own file only
+    ///
+    /// The first Ctrl-C lets a running push finish, and the second one ends at once.
+    #[command(after_long_help = "Examples:
+  folay sync
+  folay sync ~/app ~/work
+  folay sync --on change --on 15m")]
+    Sync {
+        /// Projects, or folders to search for them. Defaults to the current project, or `projects` in user config
+        paths: Vec<PathBuf>,
+
+        /// Only layers with this trigger: checkout, commit, change or an interval. Without a value only save edits
+        #[arg(long, value_name = "TRIGGER", num_args = 0..=1, value_parser = Trigger::parse)]
+        on: Option<Vec<Trigger>>,
+    },
+
+    /// Watch projects, save edits and run the `pull` and `push` triggers of their layers
+    ///
+    /// What failed is repeated until it succeeds. With `isolate = true` in user config each
+    /// attempt runs in a process of its own. A project gets watched once it has an overlay.
+    /// The first Ctrl-C lets running pushes finish, and the second one ends at once.
     Watch {
-        /// Projects or folders to watch. Defaults to `projects` in user config, or the current project
+        /// Projects, or folders to search for them. Defaults to `projects` in user config, or the current project
         paths: Vec<PathBuf>,
 
         /// Wait time after a file change before saving, in milliseconds
@@ -65,7 +86,7 @@ pub enum Command {
         debounce_ms: u64,
     },
 
-    /// Register `folay watch` with the operating system for the current user
+    /// Run `folay watch` from login on, for the `projects` in user config
     Service {
         #[command(subcommand)]
         action: ServiceAction,
@@ -155,11 +176,13 @@ pub enum Overlay {
     },
 
     /// Take paths, or a layer, out of the overlay
+    ///
+    /// Text that was not pushed is kept, and folay says where.
     Rm {
         #[arg(required_unless_present = "layer")]
         paths: Vec<PathBuf>,
 
-        /// Leave the files as ordinary ones
+        /// Leave the files as ordinary ones, or in a linked folder as local ones
         #[arg(long)]
         keep: bool,
 

@@ -7,12 +7,13 @@ mod tree;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::access::Access;
-use crate::config::{Conflict, Layer, LayerName, Place};
-use crate::files::Content;
+use crate::config::{Conflict, Layer, LayerName, Loaded, Place};
+use crate::files::{Content, Files, Hash};
 use crate::git::{Git, Repo};
 use crate::path::RelPath;
 use crate::plan::Link;
@@ -21,17 +22,21 @@ use crate::state::{Edited, Holder};
 use crate::template::Engine;
 use folder::Folder;
 use history::{AsideTarget, Origin};
-pub use history::{History, PullMode, PullOutcome, Pushed, UpstreamFork};
+pub use history::{
+    ConflictRules, History, HistoryLock, Kind, PullMode, Pushed, Remote, Step, UpstreamFork, Waits, Way,
+};
 use inplace::Inplace;
 use tree::Tree;
 
 /// Edited paths of a layer.
 pub type Edits = [(RelPath, Edited)];
+/// The edits that a source did not take, and why.
+pub type Failed = BTreeMap<RelPath, anyhow::Error>;
 
 /// Where the files of a layer are kept.
 pub trait Source: Send + Sync {
-    /// Gets the source ready for the other methods. Only this and `pull` and `push` use the network.
-    fn prepare(&self) -> Result<()>;
+    /// Gets the source ready. For a clone, `to` is its final location or a temporary one during the first download.
+    fn prepare(&self, to: Option<&Path>) -> Result<()>;
 
     /// Whether the layer's folder exists. One that never did is an empty layer.
     fn is_there(&self) -> bool {
@@ -41,6 +46,11 @@ pub trait Source: Send + Sync {
     fn files(&self) -> Result<BTreeSet<RelPath>>;
 
     fn read(&self, path: &RelPath) -> Result<Option<Content>>;
+
+    /// Whether [`Source::read`] can find a link where git wrote a text file.
+    fn has_stand_in(&self, _: &RelPath) -> Result<bool> {
+        Ok(false)
+    }
 
     /// The folder with the layer's files. `None` if it has none outside the project.
     fn root(&self) -> Option<&Path> {
@@ -57,27 +67,26 @@ pub trait Source: Send + Sync {
         false
     }
 
-    /// Writes edits into the source, if it has files of its own. It has them from then on.
-    fn take(&self, _: &Edits) -> Result<()> {
-        Ok(())
+    /// Writes edits into the source, if it has files of its own, in the place of what was `seen` there. It has them from
+    /// then on.
+    fn take(&self, _: &Edits, _seen: &[Option<Hash>]) -> Result<Failed> {
+        Ok(Failed::new())
     }
 
-    /// `edits` are those the source could not take. They are in the project folder.
-    fn pull(&self, _: &Edits, _: Conflict, _: &BTreeMap<RelPath, Conflict>, _: PullMode) -> Result<PullOutcome> {
-        Ok(PullOutcome::Clean)
-    }
-
-    /// Sends what was taken, and `edits`, on to where the source comes from.
+    /// Commits what was taken, and `edits`. `chosen` is what the user picked for it.
     fn push(
         &self,
         _: &Edits,
         _message: Option<&str>,
         _trailers: &[String],
-        _: Conflict,
-        _: &BTreeMap<RelPath, Conflict>,
-        _: PullMode,
+        _chosen: &mut Option<BTreeSet<RelPath>>,
     ) -> Result<Pushed> {
         Ok(Pushed::Nothing)
+    }
+
+    /// Puts what the user had picked back into git's index.
+    fn stage(&self, _: &Edits, _chosen: Option<&BTreeSet<RelPath>>) -> Result<()> {
+        Ok(())
     }
 
     fn history(&self) -> Option<&History> {
@@ -89,7 +98,7 @@ pub trait Source: Send + Sync {
 struct Absent;
 
 impl Source for Absent {
-    fn prepare(&self) -> Result<()> {
+    fn prepare(&self, _: Option<&Path>) -> Result<()> {
         Ok(())
     }
 
@@ -107,6 +116,8 @@ pub struct Opened {
     pub holder: Holder,
     pub source: Arc<dyn Source>,
     pub files: BTreeSet<RelPath>,
+    /// The folder of [`Source::root`], once it is there.
+    disk: Option<Files>,
     pub place: Place,
     pub access: Access,
     pub has_upstream: bool,
@@ -123,6 +134,7 @@ impl Opened {
             holder,
             source,
             files: BTreeSet::new(),
+            disk: None,
             place,
             access: layer.access.clone().unwrap_or_default(),
             has_upstream: layer.upstream.is_some(),
@@ -140,6 +152,27 @@ impl Opened {
             problem: Some(problem),
             ..Self::new(holder, layer.unwrap_or(&Layer::default()), Arc::new(Absent), place)
         }
+    }
+
+    /// Lists the files, after the source is prepared.
+    pub fn list(&mut self) -> Result<()> {
+        self.files = self.source.files()?;
+        let root = self.source.root().filter(|root| root.is_dir());
+        self.disk = root.map(|root| Files::open_below(root, root, false)).transpose()?;
+        Ok(())
+    }
+
+    /// The hash of what [`Source::read`] finds. A file that has not changed since `known` is not read.
+    pub fn hash_of(&self, path: &RelPath, known: Option<&Hash>) -> Result<Option<Hash>> {
+        if let Some(disk) = &self.disk
+            && !self.source.has_stand_in(path)?
+            && let Some(hash) = disk.hash_of(path, known)?
+            && !hash.is_link()
+        {
+            return Ok(Some(hash));
+        }
+        // The source refuses links that lead out of it.
+        Ok(self.source.read(path)?.as_ref().map(Content::hash))
     }
 
     /// The file that a link in the project shows.
@@ -216,13 +249,10 @@ pub fn open(
         Some(path) if path.join(".git").try_exists()? => {
             ensure!(at.is_none(), "it is a checkout you have, and `ref` cannot choose its branch");
             let repo = repo(path, None)?;
-            let head = match git.ask(&repo, &["symbolic-ref", "-q", "HEAD"])? {
-                Some(branch) => branch,
-                None => crate::git::text(&git.run(&repo, &["rev-parse", "--verify", "HEAD"])?)?,
-            };
+            let tree = Tree::new(git.clone(), repo, dir, None, upstream_fork, aside);
             location.push('\n');
-            location.push_str(&head);
-            Arc::new(Tree::new(git.clone(), repo, dir, None, upstream_fork, aside))
+            location.push_str(&tree.branch()?);
+            Arc::new(tree)
         }
         Some(path) if !path.join("objects").is_dir() || !path.join("HEAD").is_file() => {
             ensure!(upstream_fork.is_none(), "`upstream` applies only to git layers");
@@ -259,6 +289,48 @@ pub fn open(
     Ok(Opened::new(Holder::new(name, &location), layer, source, place))
 }
 
+/// Whether each remote of a layer answered, and what went wrong if it did not.
+pub type Answers = BTreeMap<(LayerName, Remote), Result<(), String>>;
+
+/// Asks the remotes of these layers, all at the same time, before a session needs the answers. A layer without a
+/// repository yet, or with a place that only a session can work out, is left to the session.
+pub fn ask(
+    git: &Arc<Git>,
+    project: &Project,
+    config: &Loaded,
+    names: &BTreeSet<LayerName>,
+    since: SystemTime,
+) -> Result<Answers> {
+    let engine = Engine::new(&project.names(git)?, &config.config.env);
+    let layers = &config.config.layer;
+    let opened: Vec<_> = names
+        .iter()
+        .filter_map(|name| Some((name, open(git, project, &engine, layers, name, layers.get(name)?, true).ok()?)))
+        .filter(|(_, layer)| {
+            layer.source.history().is_some_and(|history| history.data("HEAD").is_ok_and(|p| p.exists()))
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        let asked: Vec<_> = opened
+            .iter()
+            .map(|(name, layer)| {
+                let ask = || layer.source.history().map_or(Ok([Ok(()), Ok(())]), |history| history.fetch_since(since));
+                (*name, scope.spawn(ask))
+            })
+            .collect();
+        let text = |error: anyhow::Error| format!("{error:#}");
+        let mut answers = Answers::new();
+        for (name, thread) in asked {
+            let each = match thread.join().unwrap_or_else(|_| bail!("asking failed")).map_err(text) {
+                Ok(each) => each.map(|answer| answer.map_err(text)),
+                Err(error) => [Err(error.clone()), Err(error)],
+            };
+            answers.extend(Remote::ALL.map(|from| (name.clone(), from)).into_iter().zip(each));
+        }
+        Ok(answers)
+    })
+}
+
 fn resolve_upstream(
     project: &Project,
     engine: &Engine,
@@ -290,6 +362,6 @@ pub fn is_url(from: &str) -> bool {
 /// Windows permits symlinks only to some users, and some filesystems have none.
 pub fn can_link(project: &Project) -> Result<bool> {
     let probe = tempfile::tempdir_in(&project.own)?;
-    let files = crate::files::Files::open(probe.path())?;
+    let files = Files::open(probe.path())?;
     Ok(files.link(&RelPath::parse("link")?, Link::Symlink, Path::new("target")).is_ok())
 }

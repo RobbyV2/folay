@@ -1,15 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Error, Result};
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
 use crate::config::LayerName;
-use crate::files::{Content, Files};
+use crate::files::{Content, Files, Hash};
 use crate::path::RelPath;
 use crate::plan::{CONFIG, Link, Plan, Root};
 use crate::project::Project;
@@ -43,8 +41,9 @@ impl fmt::Display for Holder {
 }
 
 /// What folay did in one worktree, and the edits that are not in their layer yet.
-#[derive(Serialize)]
-pub struct State {
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Record {
     pub placed: BTreeMap<RelPath, Placed>,
     /// The private working files outlive their symlinks in the project.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -68,23 +67,51 @@ pub struct State {
     /// Clashes undone by an automatic pull, reported by `status` until resolved or pulled cleanly.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub auto_clashes: BTreeMap<LayerName, BTreeSet<RelPath>>,
+    /// What the last pull and the last push of a layer failed on.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed: BTreeMap<LayerName, BTreeMap<String, String>>,
+    /// The metadata of each generated file whose upload has begun and is not done. No push sends it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub uploading: BTreeMap<RelPath, BTreeSet<RelPath>>,
+    /// Versions of edits on their way into a layer that does not get them in one step: a plain folder, whose files are
+    /// written through and can have the beginning of one, or a remote that may have one before folay hears of it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub giving: BTreeMap<Holder, BTreeMap<RelPath, Vec<Hash>>>,
     /// Base versions of overrides (`(top_layer, path)` -> base in lower layer) for 3-way merge and drift reporting.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub override_bases: BTreeMap<LayerName, BTreeMap<RelPath, OverrideBase>>,
-    /// Overrides whose 3-way merge with changes below clashed; user's version stays and `status` reports them.
+    /// Overrides that clashed with changes below, by the hash they had then. The user's version stays, and another one
+    /// ends the clash.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub override_clashes: BTreeMap<RelPath, LayerName>,
-    #[serde(skip)]
+    pub override_clashes: BTreeMap<RelPath, Hash>,
+}
+
+/// The record of a worktree, and the contents that belong to it.
+pub struct State {
+    record: Record,
     folder: PathBuf,
+    /// The record as it is on disk. One that has not changed is not written again, since that waits for the disk.
+    written: Option<blake3::Hash>,
     /// Contents, in one folder for each of [`SAVED`], [`BASE`], [`REPLACED`] and [`ASIDE`].
-    #[serde(skip)]
     files: Files,
     /// Contents that are of no use once the record without them is written, and not before.
-    #[serde(skip)]
     unused: Vec<RelPath>,
     /// Only registrations made in this session may be undone by a rejected rule.
-    #[serde(skip)]
     registrations: Vec<(Holder, RelPath)>,
+}
+
+impl std::ops::Deref for State {
+    type Target = Record;
+
+    fn deref(&self) -> &Record {
+        &self.record
+    }
+}
+
+impl std::ops::DerefMut for State {
+    fn deref_mut(&mut self) -> &mut Record {
+        &mut self.record
+    }
 }
 
 const SAVED: &str = "saved";
@@ -99,37 +126,24 @@ const ASIDE: &str = "set-aside";
 pub struct OverrideBase {
     pub below: LayerName,
     pub commit: Option<String>,
-    pub hash: String,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Stored {
-    sparse: BTreeSet<RelPath>,
-    checkout: BTreeSet<RelPath>,
-    protected: BTreeSet<RelPath>,
-    protected_rules: Vec<(String, bool)>,
-    roots: BTreeMap<RelPath, Root>,
-    placed: BTreeMap<RelPath, Placed>,
-    saved: BTreeMap<Holder, BTreeMap<RelPath, Edit>>,
-    replaced: BTreeSet<RelPath>,
-    unignored: BTreeSet<RelPath>,
-    auto_clashes: BTreeMap<LayerName, BTreeSet<RelPath>>,
-    override_bases: BTreeMap<LayerName, BTreeMap<RelPath, OverrideBase>>,
-    override_clashes: BTreeMap<RelPath, LayerName>,
+    pub hash: Hash,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Placed {
     /// What was in the project when folay last looked. Anything else is an edit.
-    pub hash: String,
+    pub hash: Hash,
     /// Where it came from, and the hash of the version there.
-    pub version: Option<(Holder, String)>,
+    pub version: Option<(Holder, Hash)>,
     /// The destination when this file was placed, even for an override or a new file with no source version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edits: Option<Holder>,
     /// The file in a layer that the path is a link to, from the project folder if it is below it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<(Link, PathBuf)>,
+    /// The file both names had, to tell which one was replaced when a hardlink breaks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardlink: Option<(u64, u64)>,
     /// Set while a new version is being written. If that was interrupted, the file has the beginning of it.
     pub writing: bool,
     /// Set when `access.mode` controlled this file's mode, so removing the rule does not turn the mode into an edit.
@@ -138,8 +152,12 @@ pub struct Placed {
 }
 
 impl Placed {
-    pub fn generated(hash: String) -> Self {
-        Self { hash, version: None, edits: None, link: None, writing: false, custom_mode: false }
+    pub fn generated(hash: Hash) -> Self {
+        Self { hash, version: None, edits: None, link: None, hardlink: None, writing: false, custom_mode: false }
+    }
+
+    pub fn without_stamp(&self) -> Self {
+        Self { hash: self.hash.without_stamp(), ..self.clone() }
     }
 }
 
@@ -148,11 +166,11 @@ impl Placed {
 #[serde(rename_all = "lowercase")]
 pub enum Edit {
     Changed {
-        base: Option<String>,
+        base: Option<Hash>,
     },
     /// The path leaves the layer.
     Gone {
-        base: Option<String>,
+        base: Option<Hash>,
     },
 }
 
@@ -167,13 +185,12 @@ impl State {
     pub fn load(project: &Project) -> Result<Self> {
         let folder = project.own.clone();
         let file = folder.join("state.json");
-        let mut stored = if file.is_file() {
-            serde_json::from_slice(&fs::read(&file)?).with_context(|| format!("cannot read {}", file.display()))?
-        } else {
-            Stored::default()
+        let text = file.is_file().then(|| fs::read(&file)).transpose()?;
+        let mut record = match &text {
+            Some(text) => serde_json::from_slice(text).with_context(|| format!("cannot read {}", file.display()))?,
+            None => Record::default(),
         };
-        let files = Files::open(&folder)?;
-        for (holder, edits) in &mut stored.saved {
+        for (holder, edits) in &mut record.saved {
             let mut lost = BTreeSet::new();
             for (path, edit) in edits.iter() {
                 if matches!(edit, Edit::Changed { .. })
@@ -184,47 +201,56 @@ impl State {
             }
             edits.retain(|path, _| !lost.contains(path));
         }
-        stored.saved.retain(|_, edits| !edits.is_empty());
-        let Stored {
-            sparse,
-            checkout,
-            protected,
-            protected_rules,
-            roots,
-            placed,
-            saved,
-            replaced,
-            unignored,
-            auto_clashes,
-            override_bases,
-            override_clashes,
-        } = stored;
+        record.saved.retain(|_, edits| !edits.is_empty());
         Ok(Self {
-            sparse,
-            checkout,
-            protected,
-            protected_rules,
-            roots,
-            placed,
-            saved,
-            replaced,
-            unignored,
-            auto_clashes,
-            override_bases,
-            override_clashes,
+            record,
+            files: Files::open(&folder)?,
             folder,
-            files,
+            written: text.as_deref().map(blake3::hash),
             unused: Vec::new(),
             registrations: Vec::new(),
         })
     }
 
     pub fn store(&mut self) -> Result<()> {
-        let mut file = NamedTempFile::new_in(&self.folder)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
-        file.persist(self.folder.join("state.json"))?;
+        let text = serde_json::to_vec(&self.record)?;
+        let digest = Some(blake3::hash(&text));
+        let is_new = self.written != digest;
+        if is_new {
+            let content = Content::File { bytes: text, executable: false, private: false };
+            self.files.replace(&RelPath::parse("state.json")?, &content)?;
+            self.written = digest;
+        }
         for path in std::mem::take(&mut self.unused) {
-            self.files.remove(&path)?;
+            // Its name can belong to a folder by now.
+            if !path.join_to(&self.folder).is_dir() {
+                self.files.remove(&path)?;
+                self.files.prune(&path);
+            }
+        }
+        if is_new { self.drop_bases() } else { Ok(()) }
+    }
+
+    /// Removes the versions that no edit started from and that the project does not show.
+    fn drop_bases(&self) -> Result<()> {
+        let Ok(kept) = self.folder.join(BASE).read_dir() else { return Ok(()) };
+        let mut used = BTreeSet::new();
+        for edit in self.saved.values().flat_map(BTreeMap::values) {
+            let (Edit::Changed { base } | Edit::Gone { base }) = edit;
+            used.extend(base.iter().map(Hash::bytes));
+        }
+        for placed in self.placed.values() {
+            used.insert(placed.hash.bytes());
+            used.extend(placed.version.iter().map(|(_, seen)| seen.bytes()));
+        }
+        for entry in kept {
+            let entry = entry?;
+            let name = Hash::from(entry.file_name().to_string_lossy().into_owned());
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else if !used.contains(name.bytes()) {
+                fs::remove_file(entry.path())?;
+            }
         }
         Ok(())
     }
@@ -260,22 +286,57 @@ impl State {
 
     /// Makes an edit continue from another version.
     pub fn start(&mut self, holder: &Holder, path: &RelPath, base: Base) -> Result<()> {
-        let at = within(BASE, holder, path)?;
-        match &base.content {
-            Some(content) => self.put(&at, content)?,
-            None => self.unused.push(at),
+        if let Some(content) = &base.content {
+            self.keep_base(content)?;
         }
-        self.saved.entry(holder.clone()).or_default().insert(path.clone(), Edit::Changed { base: base.hash });
-        Ok(())
+        self.end_giving(holder, path);
+        let edit = Edit::Changed { base: base.hash };
+        let before = self.saved.entry(holder.clone()).or_default().insert(path.clone(), edit.clone());
+        // Whatever is saved from now on is made on top of this one, and the record has to say so before.
+        if before.is_some_and(|before| before != edit) { self.store() } else { Ok(()) }
     }
 
     fn put(&mut self, at: &RelPath, content: &Content) -> Result<()> {
-        self.unused.retain(|unused| unused != at);
-        self.files.write(at, content)
+        // The record on disk can still name what is there, for an edit that is over.
+        if self.unused.iter().any(|unused| unused == at || unused.is_below(at) || at.is_below(unused)) {
+            self.store()?;
+        }
+        self.files.replace(at, content)
+    }
+
+    pub fn give(&mut self, holder: &Holder, path: &RelPath, version: Hash) {
+        let given = self.giving.entry(holder.clone()).or_default().entry(path.clone()).or_default();
+        if !given.contains(&version) {
+            given.push(version);
+        }
+    }
+
+    pub fn gave(&self, holder: &Holder, path: &RelPath, version: &Hash) -> bool {
+        self.giving.get(holder).and_then(|given| given.get(path)).is_some_and(|given| given.contains(version))
+    }
+
+    /// An edit that ends or goes on from another version leaves nothing on its way.
+    fn end_giving(&mut self, holder: &Holder, path: &RelPath) {
+        if let Some(given) = self.giving.get_mut(holder) {
+            given.remove(path);
+        }
+        self.giving.retain(|_, given| !given.is_empty());
+    }
+
+    /// Keeps a version that an edit starts from, or that the project still shows after the edit went on from another. One
+    /// that is cut off does not have its hash. Nothing merges links, and not every system can keep one.
+    pub fn keep_base(&self, content: &Content) -> Result<()> {
+        let hash = content.hash();
+        if matches!(content, Content::File { .. }) && self.base(&hash)?.is_none() {
+            let at = base_at(&hash)?;
+            self.files.remove(&at)?;
+            self.files.create(&at, content)?;
+        }
+        Ok(())
     }
 
     /// Takes a path out of a layer.
-    pub fn take_out(&mut self, holder: &Holder, path: &RelPath, base: Option<String>) -> Result<()> {
+    pub fn take_out(&mut self, holder: &Holder, path: &RelPath, base: Option<Hash>) -> Result<()> {
         self.forget(holder, path)?;
         self.saved.entry(holder.clone()).or_default().insert(path.clone(), Edit::Gone { base });
         Ok(())
@@ -286,7 +347,8 @@ impl State {
             edits.remove(path);
         }
         self.saved.retain(|_, edits| !edits.is_empty());
-        self.unused.extend([within(SAVED, holder, path)?, within(BASE, holder, path)?]);
+        self.end_giving(holder, path);
+        self.unused.push(within(SAVED, holder, path)?);
         Ok(())
     }
 
@@ -295,6 +357,17 @@ impl State {
         let at = write_set_aside_at(&self.files, holder.layer(), path, content)?;
         self.unused.retain(|unused| unused != &at);
         Ok(at.join_to(&self.folder))
+    }
+
+    /// Keeps a text whose name another file took while folay was at work.
+    pub fn keep_overtaken(&mut self, path: &RelPath, old: &Content) -> Result<()> {
+        let placed = self.placed.get(path);
+        let known = placed.and_then(|placed| placed.edits.as_ref().or(Some(&placed.version.as_ref()?.0)));
+        let holder =
+            known.cloned().map_or_else(|| Ok(Holder::new(&LayerName::parse("project")?, "")), Ok::<_, Error>)?;
+        let kept = self.set_aside(&holder, path, old)?;
+        eprintln!("{path}: another file took its place, and the earlier one is kept in {}", kept.display());
+        Ok(())
     }
 
     pub fn edit(&self, holder: &Holder, path: &RelPath) -> Option<&Edit> {
@@ -312,9 +385,9 @@ impl State {
         })
     }
 
-    /// The version an edit started from, if its content is known.
-    pub fn base(&self, holder: &Holder, path: &RelPath) -> Result<Option<Content>> {
-        self.files.read(&within(BASE, holder, path)?)
+    /// A version that was kept with [`State::keep_base`].
+    pub fn base(&self, hash: &Hash) -> Result<Option<Content>> {
+        Ok(self.files.read(&base_at(hash)?)?.filter(|content| content.hash() == *hash))
     }
 
     pub fn edits(&self, holder: &Holder) -> impl Iterator<Item = (&RelPath, &Edit)> {
@@ -339,16 +412,12 @@ impl State {
     }
 
     /// A filter running concurrently must see the whole file from one placement.
-    pub fn replace(&mut self, path: &RelPath, bytes: &[u8]) -> Result<()> {
-        let at = replacement(path)?;
-        self.unused.retain(|unused| unused != &at);
-        let full = at.join_to(&self.folder);
-        let parent = full.parent().context("a replacement needs a parent directory")?;
-        fs::create_dir_all(parent)?;
-        let mut temp = NamedTempFile::new_in(parent)?;
-        temp.write_all(bytes)?;
-        temp.persist(full)?;
-        self.replaced.insert(path.clone());
+    pub fn replace(&mut self, path: &RelPath, bytes: Vec<u8>) -> Result<()> {
+        let content = Content::File { bytes, executable: false, private: false };
+        if self.replacement(path)?.as_ref() != Some(&content) {
+            self.put(&replacement(path)?, &content)?;
+            self.replaced.insert(path.clone());
+        }
         Ok(())
     }
 
@@ -362,7 +431,7 @@ impl State {
 /// A version, by its hash and, where it can still be read, its content.
 #[derive(Default)]
 pub struct Base {
-    pub hash: Option<String>,
+    pub hash: Option<Hash>,
     pub content: Option<Content>,
 }
 
@@ -385,16 +454,34 @@ pub fn write_set_aside(
 }
 
 fn write_set_aside_at(files: &Files, layer: &str, path: &RelPath, content: &Content) -> Result<RelPath> {
-    let name = format!("{ASIDE}/{layer}/{path}");
-    let mut at = RelPath::parse(&name)?;
-    for number in 1.. {
-        if files.read(&at)?.is_none_or(|kept| kept == *content) {
-            break;
+    let is_folder = |at: &RelPath| Some(at.join_to(files.root()).symlink_metadata().ok()?.is_dir());
+    // An earlier version can be a file where this one has a folder, or the reverse.
+    let mut number = 0;
+    let folder = loop {
+        let folder = RelPath::parse(&numbered(&format!("{ASIDE}/{layer}"), number))?;
+        let at = RelPath::parse(&format!("{folder}/{path}"))?;
+        let is_taken = at.folders().any(|above| above.is_below(&folder) && is_folder(&above) == Some(false));
+        if !is_taken && is_folder(&at) != Some(true) {
+            break folder;
         }
-        at = RelPath::parse(&format!("{name}.{number}"))?;
+        number += 1;
+    };
+    for number in 0.. {
+        let at = RelPath::parse(&numbered(&format!("{folder}/{path}"), number))?;
+        if files.read(&at)?.is_none_or(|kept| kept == *content) {
+            files.replace(&at, content)?;
+            return Ok(at);
+        }
     }
-    files.write(&at, content)?;
-    Ok(at)
+    unreachable!()
+}
+
+fn numbered(name: &str, number: usize) -> String {
+    if number == 0 { name.to_owned() } else { format!("{name}.{number}") }
+}
+
+fn base_at(hash: &Hash) -> Result<RelPath> {
+    RelPath::parse(&format!("{BASE}/{hash}"))
 }
 
 fn within(kind: &str, holder: &Holder, path: &RelPath) -> Result<RelPath> {

@@ -7,14 +7,18 @@ use anyhow::{Result, bail};
 use crate::cli::Side;
 use crate::config::{read_or_empty, write_text};
 use crate::files::{Content, Files};
-use crate::git::Git;
+use crate::git::{Git, Repo};
 use crate::path::{Pattern, RelPath};
 use crate::plan::{Link, Plan};
 use crate::project::Project;
 use crate::state::State;
 
-/// Protect both the current plan and any files that have yet to be withdrawn.
-pub fn hide(git: &Git, project: &Project, plan: &Plan, state: &mut State) -> Result<()> {
+/// What cannot be had at a path, and why.
+type Faults = BTreeMap<RelPath, String>;
+
+/// Protect both the current plan and any files that have yet to be withdrawn. Returns the roots that git would show and
+/// the protected files that it would not.
+pub fn hide(git: &Git, project: &Project, plan: &Plan, state: &mut State) -> Result<Faults> {
     // Keep regular files protected until a change of placement actually takes effect.
     let protected: BTreeSet<_> = paths(plan, state)
         .filter(|p| {
@@ -45,20 +49,21 @@ pub fn hide(git: &Git, project: &Project, plan: &Plan, state: &mut State) -> Res
         lines.extend(protected.iter().map(|path| format!("!{}", path.git_line())));
     }
     write_block(git, project, "exclude", lines)?;
-    let exposed = check(git, project, plan, state)?;
-    if let Some(path) = exposed.iter().find(|path| is_root(plan, state, path)) {
-        // A branch's .gitignore can expose existing links. Git never runs a clean filter on a symlink.
-        let files = Files::open(&project.root)?;
-        let working = project.own.join("working");
-        for root in state.roots.keys().filter(|p| exposed.contains(*p)) {
-            if files.shows(root, Link::Symlink, &root.join_to(&working)) {
-                files.remove(root)?;
-            }
+    let mut faults = Faults::new();
+    let mut exposed = check(git, project, plan, state, &mut faults)?;
+    // A branch's .gitignore can expose existing links. Git never runs a clean filter on a symlink.
+    let (files, working) = (Files::open(&project.root)?, project.own.join("working"));
+    for root in exposed.extract_if(.., |path| is_root(plan, state, path)) {
+        if state.roots.contains_key(&root) && files.shows(&root, Link::Symlink, &root.join_to(&working)) {
+            files.remove(&root)?;
         }
-        bail!("{path}: Git cannot hide this link. Remove the exception in .gitignore or use copy placement");
+        let reason = "Git cannot hide this link. Remove the exception in .gitignore or use copy placement";
+        faults.insert(root, reason.to_owned());
     }
-    if let Some(path) = protected.iter().find(|path| !exposed.contains(*path)) {
-        bail!("{path}: Git still ignores this protected file. Check its rules with git check-ignore -v -- {path}");
+    for path in protected.difference(&exposed) {
+        let reason =
+            format!("Git still ignores this protected file. Check its rules with git check-ignore -v -- {path}");
+        faults.entry(path.clone()).or_insert(reason);
     }
     let mut filtered = BTreeSet::new();
     filtered.extend(state.sparse.iter().map(|path| filter_line(&path.git_line())));
@@ -87,8 +92,11 @@ pub fn hide(git: &Git, project: &Project, plan: &Plan, state: &mut State) -> Res
             filtered.insert(filter_line(&format!("{}/**", path.git_line())));
         }
     }
-    let in_use = write_block(git, project, "attributes", filtered.into_iter().collect())?;
-    set_filter(git, project, in_use)
+    match write_block(git, project, "attributes", filtered.into_iter().collect())? {
+        InUse { before: false, now: false } => {}
+        InUse { now, .. } => set_filter(git, project, now)?,
+    }
+    Ok(faults)
 }
 
 fn filter_line(line: &str) -> String {
@@ -103,25 +111,24 @@ fn is_root(plan: &Plan, state: &State, path: &RelPath) -> bool {
 /// Git sees a directory link as one file and refuses to inspect paths through it.
 /// Keep old placements covered until they have been withdrawn.
 fn paths<'a>(plan: &'a Plan, state: &'a State) -> impl Iterator<Item = &'a RelPath> {
-    let roots = !plan.roots.is_empty() || !state.roots.is_empty();
-    plan.entries.keys().chain(state.placed.keys()).chain(plan.roots.keys()).chain(state.roots.keys()).filter(
-        move |path| {
-            !plan.left.contains(*path)
-                && !plan.parked_path(path)
-                && (!roots || !path.folders().any(|p| is_root(plan, state, &p)))
-        },
-    )
+    let is_linked = |path: &RelPath| !state.roots.is_empty() && path.above().any(|p| state.roots.contains_key(p));
+    plan.entries
+        .keys()
+        .chain(state.placed.keys())
+        .chain(plan.roots.keys())
+        .chain(state.roots.keys())
+        .filter(move |path| !plan.left.contains(*path) && !plan.parked_path(path) && !is_linked(path))
 }
 
 /// A dry run leaves the current exclude block in place. Account for the proposed links and exceptions.
 pub fn unignored(git: &Git, project: &Project, plan: &Plan, state: &State) -> Result<BTreeSet<RelPath>> {
-    let mut shown = check(git, project, plan, state)?;
+    let mut shown = check(git, project, plan, state, &mut Faults::new())?;
     shown.retain(|path| !is_root(plan, state, path));
     shown.extend(plan.protected.iter().cloned());
     Ok(shown)
 }
 
-fn check(git: &Git, project: &Project, plan: &Plan, state: &State) -> Result<BTreeSet<RelPath>> {
+fn check(git: &Git, project: &Project, plan: &Plan, state: &State, faults: &mut Faults) -> Result<BTreeSet<RelPath>> {
     let hidden: BTreeSet<_> = paths(plan, state)
         .filter(|path| {
             !plan.replaces.contains(*path)
@@ -129,38 +136,45 @@ fn check(git: &Git, project: &Project, plan: &Plan, state: &State) -> Result<BTr
         })
         .cloned()
         .collect();
-    if hidden.is_empty() {
-        return Ok(hidden);
+    let [ignored, unknown] = ignored(git, &project.repo(), &hidden.iter().collect::<Vec<_>>())?;
+    for path in unknown.iter().filter(|path| is_root(plan, state, path) || plan.protected.contains(*path)) {
+        let reason = "Git cannot check this path. Choose a path outside links and submodules";
+        faults.insert(path.clone(), reason.to_owned());
+    }
+    Ok(&(&hidden - &ignored) - &unknown)
+}
+
+/// Those of the paths that git ignores in a working folder, and those for which it cannot say, such as in a submodule or
+/// beyond a link. One of the latter ends git's answer for all, and the paths are then asked in halves.
+pub fn ignored(git: &Git, repo: &Repo, paths: &[&RelPath]) -> Result<[BTreeSet<RelPath>; 2]> {
+    if paths.is_empty() {
+        return Ok([BTreeSet::new(), BTreeSet::new()]);
     }
     // With `./` git takes any name for what it is. `:` at its beginning would have a meaning otherwise.
-    let input: Vec<_> = hidden.iter().map(|path| format!("./{path}")).collect();
-    let ask = |input: &str| -> Result<Option<String>> {
-        let output = git.try_with(&project.repo(), &["check-ignore", "-z", "--stdin"], input.as_bytes())?;
-        // 1 says that none is ignored. More is an error, such as for a path in a submodule.
-        Ok(if matches!(output.status.code(), Some(0 | 1)) { Some(String::from_utf8(output.stdout)?) } else { None })
-    };
-    if let Some(ignored) = ask(&input.join("\0"))? {
-        let ignored: BTreeSet<_> = ignored.split('\0').filter_map(|path| path.strip_prefix("./")).collect();
-        return Ok(hidden.into_iter().filter(|path| !ignored.contains(path.as_str())).collect());
+    let input: Vec<_> = paths.iter().map(|path| format!("./{path}")).collect();
+    let output = git.try_with(repo, &["check-ignore", "-z", "--stdin"], input.join("\0").as_bytes())?;
+    // 1 says that none is ignored. More is an error.
+    if matches!(output.status.code(), Some(0 | 1)) {
+        let printed = String::from_utf8(output.stdout)?;
+        let paths = printed.split('\0').filter_map(|path| RelPath::parse(path.strip_prefix("./")?).ok());
+        return Ok([paths.collect(), BTreeSet::new()]);
     }
-    let mut shown = BTreeSet::new();
-    for path in hidden {
-        match ask(&format!("./{path}"))? {
-            Some(ignored) if ignored.is_empty() => {
-                shown.insert(path);
-            }
-            None if is_root(plan, state, &path) || plan.protected.contains(&path) => {
-                bail!("{path}: Git cannot check this path. Choose a path outside links and submodules");
-            }
-            _ => {}
-        }
+    if let [path] = paths {
+        return Ok([BTreeSet::new(), BTreeSet::from([(*path).clone()])]);
     }
-    Ok(shown)
+    let (first, second) = paths.split_at(paths.len() / 2);
+    let ([a, b], [c, d]) = (ignored(git, repo, first)?, ignored(git, repo, second)?);
+    Ok([&a | &c, &b | &d])
+}
+
+/// Whether any worktree has lines in a file of `.git/info`.
+struct InUse {
+    before: bool,
+    now: bool,
 }
 
 /// Replaces this worktree's lines in a shared file of `.git/info`.
-/// Returns whether any worktree has lines in it.
-fn write_block(git: &Git, project: &Project, name: &str, block: Vec<String>) -> Result<bool> {
+fn write_block(git: &Git, project: &Project, name: &str, block: Vec<String>) -> Result<InUse> {
     let file = project.common_dir.join("info").join(name);
     let old = read_or_empty(&file)?;
     let own = project.git_dir.strip_prefix(&project.common_dir).unwrap_or(Path::new("")).to_string_lossy();
@@ -185,7 +199,7 @@ fn write_block(git: &Git, project: &Project, name: &str, block: Vec<String>) -> 
         blocks.insert(own.as_ref(), block);
     }
     // Git takes the last match. An exception in one worktree cannot unhide a file placed in another.
-    let in_use = !blocks.is_empty();
+    let now = !blocks.is_empty();
     let exceptions = blocks.len() > 1 && blocks.values().flatten().any(|line| line.starts_with('!'));
     if exceptions {
         check_shared(&blocks, project.ignore_case(git)?)?;
@@ -213,7 +227,7 @@ fn write_block(git: &Git, project: &Project, name: &str, block: Vec<String>) -> 
     if new != old {
         write_text(&file, &new)?;
     }
-    Ok(in_use)
+    Ok(InUse { before: old.contains(START), now })
 }
 
 /// A worktree must not hide another's protected name, including a file not yet discovered by folay.

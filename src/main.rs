@@ -1,5 +1,12 @@
+/// Every line that folay says goes through [`sync::with_name`], which can tell projects apart.
+macro_rules! println {
+    ($($text:tt)*) => { std::println!("{}", $crate::sync::with_name(&format!($($text)*))) };
+}
+macro_rules! eprintln {
+    ($($text:tt)*) => { std::eprintln!("{}", $crate::sync::with_name(&format!($($text)*))) };
+}
+
 mod access;
-mod auto;
 mod cli;
 mod commands;
 mod config;
@@ -8,16 +15,20 @@ mod env;
 mod files;
 mod git;
 mod hide;
+mod hooks;
 mod path;
 mod place;
 mod plan;
 mod project;
+mod service;
 mod session;
 mod source;
 mod sparse;
 mod state;
 mod status;
+mod sync;
 mod template;
+mod watch;
 mod working;
 
 use std::io::Write;
@@ -34,6 +45,8 @@ use git::Git;
 use path::RelPath;
 use project::Project;
 use session::Session;
+use source::PullMode;
+use sync::Due;
 
 fn main() -> ExitCode {
     match run(&Cli::parse()) {
@@ -56,9 +69,13 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             let git = Git::find()?;
             hide::filter(&git, &Project::find(&git, &cli.folder)?, *side, path)?;
         }
-        Command::Hook { event, args } => auto::run_hook(cli, *event, args)?,
-        Command::Watch { paths, debounce_ms } => auto::watch(cli, paths, *debounce_ms)?,
-        Command::Service { action } => auto::service(cli, action)?,
+        Command::Hook { event, args } => hooks::hook(cli, *event, args),
+        Command::Sync { paths, on } => {
+            let due = on.as_ref().map_or(Due::Everything, |on| Due::Fired(on.iter().copied().collect()));
+            sync::sync_all(cli, paths, &due)?;
+        }
+        Command::Watch { paths, debounce_ms } => watch::watch(cli, paths, *debounce_ms)?,
+        Command::Service { action } => service::service(cli, action)?,
         Command::Compose { action, .. } => env::compose(cli, action)?,
         Command::Secretspec => env::secretspec(cli)?,
         Command::Overlay(Overlay::Config(args @ ConfigArgs { value: None, unset: false, .. })) => show(cli, args)?,
@@ -91,8 +108,8 @@ fn work(cli: &Cli, command: &Overlay) -> Result<ExitCode> {
         }
         Overlay::Rm { layer: Some(layer), .. } => session.rm_layer(&LayerName::parse(layer)?)?,
         Overlay::Rm { paths, keep, .. } => session.rm(&relative(&session, cli, paths)?, *keep)?,
-        Overlay::Pull { layers } => session.pull(&names(layers)?)?,
-        Overlay::Push { layers, message } => session.push(&names(layers)?, message.as_deref())?,
+        Overlay::Pull { layers } => session.pull(&names(layers)?, PullMode::Manual)?,
+        Overlay::Push { layers, message } => session.push(&names(layers)?, message.as_deref(), PullMode::Manual)?,
         Overlay::Git { layer, args } => {
             let status = session.git(&cli.folder, layer.as_deref(), args)?;
             code = ExitCode::from(status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1));
@@ -133,6 +150,9 @@ fn work(cli: &Cli, command: &Overlay) -> Result<ExitCode> {
         }
     }
     session.settle()?;
+    for offer in &session.offers {
+        eprintln!("{}", offer.notice());
+    }
     let troubles = session.troubles();
     ensure!(troubles.is_empty(), "{}", troubles.join("\n"));
     Ok(code)

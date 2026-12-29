@@ -3,6 +3,50 @@ use serde_json::json;
 use crate::world::World;
 
 #[test]
+fn sync_stages_and_merges_without_downloading_other_folders() {
+    let w = World::new();
+    let url = w.remote("mine", &[("app/A", "1\n2\n3\n4\n5\n"), ("other/B", "outside")]);
+    let p = w.project("app");
+    p.folay(&["clone", &url, "--dir", "app"]);
+    p.write("A", "one\n2\n3\n4\n5\n");
+    p.folay(&["sync"]);
+    let peer = w.checkout(&url, "peer");
+    assert_eq!(peer.read("app/A"), p.read("A"));
+    peer.write("app/A", "one\n2\n3\n4\nfive\n");
+    peer.publish("last line");
+    p.write("A", "first\n2\n3\n4\n5\n");
+    p.folay(&["sync"]);
+    peer.git(&["pull", "-q"]);
+    assert_eq!(peer.read("app/A"), "first\n2\n3\n4\nfive\n");
+    assert_eq!(peer.read("other/B"), "outside");
+    let outside = peer.git(&["rev-parse", "HEAD:other/B"]);
+    let layer = p.at(".git/folay/layers/mine");
+    let objects = layer.git(&["rev-list", "--objects", "--no-object-names", "--missing=print", "HEAD"]);
+    assert!(objects.contains(&format!("?{outside}")), "{objects}");
+}
+
+#[test]
+fn a_pull_preview_uses_the_layers_object_format() {
+    let w = World::new();
+    let remote = w.folder("mine.git", &[]);
+    if remote.git(&["--version"]).contains(" 2.27.") {
+        return;
+    }
+    remote.git(&["init", "-q", "--bare", "--object-format=sha256"]);
+    let url = w.url("mine");
+    let peer = w.checkout(&url, "peer");
+    peer.write("A", "before");
+    peer.publish("first");
+    let p = w.project("app");
+    p.folay(&["clone", &url]);
+    peer.write("A", "after");
+    peer.publish("update");
+    let preview = p.folay(&["--dry-run", "pull"]);
+    assert!(preview.contains("newer versions of A"), "{preview}");
+    assert_eq!(p.read("A"), "before");
+}
+
+#[test]
 fn one_edit_is_staged_and_pushed_alone() {
     for place in ["inplace", "copy"] {
         let w = World::new();

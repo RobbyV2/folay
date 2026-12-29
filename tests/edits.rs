@@ -156,6 +156,32 @@ fn rm_keep_leaves_an_ordinary_file() {
         p.folay(&["push"]);
         assert_eq!((corp.read("A").as_str(), mine.exists("A"), mine.exists("B")), ("corp", false, false), "{place}");
         assert_eq!(p.git(&["status", "--porcelain"]), "?? A\n?? B", "{place}");
+        mine.write("B", "new on another device");
+        p.write("B", "only here");
+        p.folay(&["pull"]);
+        p.folay(&["push"]);
+        assert_eq!((mine.read("B").as_str(), p.read("B").as_str()), ("new on another device", "only here"));
+    }
+}
+
+#[test]
+fn removing_a_link_after_writing_through_it_does_not_send_the_edit() {
+    for place in ["symlink", "hardlink"] {
+        let w = World::new();
+        let url = w.remote("mine", &[("A", "old"), ("B", "old")]);
+        let p = w.project("app");
+        p.folay(&["clone", &url, "--place", place]);
+        p.write("A", "unsent");
+        p.write("B", "unsent");
+        p.folay(&["rm", "--keep", "A"]);
+        p.folay(&["rm", "B"]);
+        assert_eq!((p.read("A").as_str(), p.read("B").as_str()), ("unsent", "unsent"));
+        p.write("A", "local");
+        p.folay(&["push"]);
+        p.folay(&["push"]);
+        let peer = w.checkout(&url, "peer");
+        assert!(!peer.exists("A") && !peer.exists("B"), "{place}");
+        assert_eq!((p.read("A").as_str(), p.read("B").as_str()), ("local", "unsent"));
     }
 }
 
@@ -205,40 +231,177 @@ fn rm_of_a_folder() {
 }
 
 #[test]
-fn a_partial_removal_cannot_leave_ordinary_files_inside_a_directory_link() {
+fn a_file_in_a_folder_link_is_removed_like_any_other() {
     for place in ["copy", "directory"] {
-        let (_w, p, corp, mine) = two(&[("d/shared", "team")], &[("d/a", "one"), ("b", "two")], place);
+        let files = [("d/a", "one"), ("d/edited", "one"), ("d/stays", "one"), ("b", "two")];
+        let (_w, p, corp, mine) = two(&[("d/shared", "team")], &files, place);
         if place == "copy" {
             p.folay(&["add", "--place", "directory", "d"]);
         }
         p.write("d/new", "fresh");
-        for args in [&["rm", "--keep", "b", "d/a"][..], &["rm", "d/shared"], &["rm", "d/new"]] {
-            assert!(p.folay_fails(args).contains("folay add --place copy d"));
-        }
-        p.folay(&["push"]);
-        assert_eq!(mine.read("b"), "two");
-        assert_eq!(mine.read("d/a"), "one");
-        assert_eq!(mine.read("d/new"), "fresh");
-        assert_eq!(corp.read("d/shared"), "team");
-        assert_eq!(p.read("d/shared"), "team");
-        p.folay(&["rm", "d/a"]);
-        p.folay(&["push"]);
-        assert!(!mine.exists("d/a") && !p.exists("d/a"));
+        p.write("d/edited", "edited");
+        p.folay(&["rm", "--keep", "b", "d/a"]);
+        p.folay(&["rm", "d/shared", "d/new", "d/edited"]);
         assert!(p.path().join("d").is_symlink());
+        for path in ["d/shared", "d/new", "d/edited"] {
+            assert!(!p.exists(path), "{place}: {path}");
+        }
+        let aside = p.at(".git/folay/set-aside/mine/d");
+        assert_eq!((aside.read("new").as_str(), aside.read("edited").as_str()), ("fresh", "edited"));
+        p.write("d/a", "local");
+        p.folay(&["push"]);
+        assert_eq!((p.read("b").as_str(), p.read("d/a").as_str()), ("two", "local"));
+        assert_eq!((corp.read("d/shared").as_str(), mine.read("d/stays").as_str()), ("team", "one"));
+        for path in ["b", "d/a", "d/shared", "d/new", "d/edited"] {
+            assert!(!mine.exists(path) && p.status().of(path, "path").is_null(), "{place}: {path}");
+        }
     }
 }
 
 #[test]
-fn removing_overrides_cannot_reopen_a_directory_over_an_excluded_file() {
-    let (_w, p, _corp, mine) = two(&[("d/a", "shared"), ("d/b", "other")], &[("d/a", "mine")], "directory");
-    assert!(p.folay_fails(&["rm", "d"]).contains("folay add --place copy d"));
+fn keeping_the_last_file_in_a_linked_folder_still_excludes_it_when_the_folder_returns() {
+    for user_rule in [false, true] {
+        let (w, p, _corp, mine) = two(&[], &[("d/a", "one")], "directory");
+        if user_rule {
+            w.user_config("[paths]\n'd/a' = true\n");
+        }
+        p.folay(&["rm", "--keep", "d/a"]);
+        p.folay(&["push"]);
+        assert_eq!(p.read("d/a"), "one");
+        assert_eq!(mine.exists("folay.toml"), !user_rule);
+        p.write("d/a", "local");
+        mine.write("d/b", "two");
+        p.folay(&["pull"]);
+        p.folay(&["push"]);
+        assert!(p.path().join("d").is_symlink());
+        assert_eq!((p.read("d/a").as_str(), p.read("d/b").as_str()), ("local", "two"));
+        assert!(!mine.exists("d/a") && p.status().of("d/a", "path").is_null());
+    }
+}
+
+#[test]
+fn removing_a_linked_folder_and_its_child_keeps_unsent_text_in_either_order() {
+    for paths in [["rm", "d", "d/new"], ["rm", "d/new", "d"]] {
+        let (_w, p, _corp, mine) = two(&[], &[("d/a", "one")], "directory");
+        p.write("d/new", "fresh");
+        p.folay(&paths);
+        p.folay(&["push"]);
+        assert!(!p.path().join("d").is_symlink() && !mine.exists("d/new"));
+        assert_eq!(p.read("d/new"), "fresh");
+    }
+}
+
+#[test]
+fn removing_a_folder_with_overrides_shows_what_is_below_them() {
+    let (_w, p, corp, mine) = two(&[("d/a", "shared"), ("d/b", "other")], &[("d/a", "mine")], "directory");
+    p.write("d/new", "fresh");
+    p.folay(&["rm", "d"]);
     p.folay(&["push"]);
-    assert_eq!(mine.read("d/a"), "mine");
-    assert_eq!(p.read("d/b"), "other");
+    assert_eq!((p.read("d/a").as_str(), p.exists("d/b"), p.read("d/new").as_str()), ("shared", false, "fresh"));
+    assert!(p.path().join("d").is_symlink());
+    assert!(!mine.exists("d/a") && !mine.exists("d/new") && corp.exists("d/b"));
     p.folay(&["rm", "--keep", "d"]);
     p.folay(&["push"]);
-    assert_eq!(p.read("d/a"), "mine");
-    assert!(!mine.exists("d/a") && !p.path().join("d").is_symlink());
+    assert_eq!((p.read("d/a").as_str(), p.read("d/new").as_str()), ("shared", "fresh"));
+    assert!(!p.path().join("d").is_symlink() && !mine.exists("d/a") && corp.exists("d/a"));
+}
+
+#[test]
+fn a_staged_removal_is_reported_even_when_the_file_remains() {
+    for place in ["inplace", "copy"] {
+        let w = World::new();
+        let url = w.remote("mine", &[("d/a", "one"), ("d/b", "two")]);
+        let p = w.project("app");
+        p.folay(&["clone", &url, "--place", place]);
+        p.folay(&["git", "rm", "--cached", "d/a"]);
+        assert_eq!(p.read("d/a"), "one");
+        let status = p.status();
+        assert_eq!(status.0["removed"], json!({ "mine": ["d/a"] }), "{place}");
+        assert_eq!(status.of("d/a", "marks"), json!([]));
+        assert!(p.folay(&["--dry-run", "push"]).contains("mine: would lose d/a"));
+        p.folay(&["push"]);
+        assert!(!w.checkout(&url, "peer").exists("d/a"));
+        assert_eq!(p.status().0["removed"], json!({}));
+    }
+}
+
+#[test]
+fn status_and_a_preview_name_removals_until_they_are_sent() {
+    let w = World::new();
+    let corp = w.remote("corp", &[("A", "corp")]);
+    let url = w.remote("mine", &[("p/A", "mine"), ("p/notes/x", "1"), ("p/B", "1")]);
+    for place in ["symlink", "directory"] {
+        let p = w.project(place);
+        p.local(&format!(
+            "stack = ['corp', 'mine']\n[layer.corp]\nfrom = '{corp}'\n[layer.mine]\nfrom = '{url}'\ndir = 'p'\n\
+             place = '{place}'\n"
+        ));
+        p.folay(&["pull"]);
+        p.folay(&["rm", "A", "notes/x"]);
+        for _ in 0..2 {
+            let status = p.status();
+            assert_eq!(status.0["removed"], json!({ "mine": ["A", "notes/x"] }));
+            assert_eq!((status.of("A", "layer"), status.of("A", "marks")), (json!("corp"), json!([])));
+            assert!(p.folay(&["status"]).contains("  notes/x (mine): removed\n"));
+            assert_eq!(p.folay(&["--dry-run", "push"]).matches("mine: would lose").count(), 2);
+            // A pull takes the removal into the layer's own files, and it still is not sent.
+            p.folay(&["pull"]);
+        }
+        p.write("B", place);
+        assert!(p.folay(&["--dry-run", "push"]).contains("mine: would get B"));
+        p.folay(&["push"]);
+        assert_eq!(p.status().0["removed"], json!({}));
+        let other = w.checkout(&url, &format!("other-{place}"));
+        assert!(!other.exists("p/A") && !other.exists("p/notes/x"));
+        other.write("p/A", "mine");
+        other.write("p/notes/x", "1");
+        other.publish("again");
+    }
+    let p = w.project("inplace");
+    p.folay(&["clone", &corp]);
+    p.write("new", "1");
+    p.folay(&["git", "update-index", "--add", "new"]);
+    assert_eq!(p.status().0["removed"], json!({}));
+    p.folay(&["rm", "A"]);
+    assert_eq!(p.status().0["removed"], json!({ "corp": ["A"] }));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_executable_bit_and_a_text_from_two_devices_merge() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let w = World::new();
+    let url = w.remote("mine", &[("notes/run", "one\ntwo\nthree\n"), ("notes/stop", "one\ntwo\nthree\n")]);
+    let set = |dir: &Dir, path: &str, mode| {
+        std::fs::set_permissions(dir.path().join(path), PermissionsExt::from_mode(mode)).unwrap();
+    };
+    let first = w.checkout(&url, "first");
+    set(&first, "notes/stop", 0o755);
+    first.publish("a mode");
+    for place in ["copy", "directory"] {
+        let devices = [w.project(&format!("{place}/1")), w.project(&format!("{place}/2"))];
+        for device in &devices {
+            device.folay(&["clone", &url, "--place", place, "--name", "mine"]);
+        }
+        let [text, mode] = &devices;
+        set(mode, "notes/run", 0o755);
+        set(mode, "notes/stop", 0o644);
+        mode.folay(&["push"]);
+        for path in ["notes/run", "notes/stop"] {
+            text.write(path, &format!("one\n{place}\nthree\n"));
+        }
+        text.folay(&["push"]);
+        mode.folay(&["pull"]);
+        for device in &devices {
+            let is_executable = |path| device.path().join(path).metadata().unwrap().permissions().mode() & 0o100 != 0;
+            assert!(is_executable("notes/run") && !is_executable("notes/stop"), "{place}");
+            assert!(device.read("notes/run").contains(place));
+        }
+        set(text, "notes/run", 0o644);
+        set(text, "notes/stop", 0o755);
+        text.folay(&["push"]);
+    }
 }
 
 #[test]
@@ -518,31 +681,63 @@ fn unsetting_a_value_reveals_the_inherited_setting() {
 
 #[cfg(unix)]
 #[test]
-fn a_failed_upload_does_not_publish_its_metadata() {
-    let w = World::new();
-    let p = w.project("app");
-    let overlay = w.folder("overlay", &[]);
-    p.local(
-        r#"stack = ["mine"]
-[layer.mine]
-from = "../overlay"
-place = "copy"
-[provider.blob]
-output = "path"
-get = ["false"]
-check = ["touch", "ran-check"]
-put = [["cp", "model", "model.meta"], ["false"]]
-files = ["{{ path }}.meta"]
-"#,
-    );
-    p.write("model", "local data");
-    p.folay(&["add", "--from", "blob", "model"]);
-    p.folay(&["--dry-run", "push"]);
-    assert!(!p.exists("ran-check") && !p.exists("model.meta"));
-    for _ in 0..2 {
-        assert!(p.folay_fails(&["push"]).contains("cannot push model"));
-        assert!(!overlay.exists("model.meta"));
+fn a_failed_upload_holds_back_its_metadata_and_nothing_else() {
+    for (kind, last) in [("copy", "false"), ("symlink", "false"), ("symlink", "kill -9 $PPID"), ("inplace", "false")] {
+        let w = World::new();
+        let p = w.project("app");
+        let url =
+            w.remote("mine", &[("p/model.meta", "old"), ("p/NOTES", "old"), ("model.meta", "old"), ("NOTES", "old")]);
+        let sent = |name: &str| {
+            let path = if kind == "inplace" { name.to_owned() } else { format!("p/{name}") };
+            w.folder("mine.git", &[]).git(&["show", &format!("main:{path}")])
+        };
+        let dir = if kind == "inplace" { "" } else { "dir = 'p'" };
+        p.local(&format!(
+            "stack = ['mine']\n[layer.mine]\nfrom = '{url}'\n{dir}\nplace = '{kind}'\n[provider.blob]\n\
+             output = 'path'\nget = ['cp', 'model.meta', '{{{{ path }}}}']\ncheck = ['touch', 'ran-check']\n\
+             put = [['cp', 'model', 'model.meta'], ['sh', '-c', 'test -e online || {last}']]\n\
+             files = ['{{{{ path }}}}.meta']\n[paths]\nmodel = {{ from = 'blob' }}\n"
+        ));
+        p.folay(&["pull"]);
+        p.write("model", "data");
+        p.write("NOTES", "new");
+        p.folay(&["--dry-run", "push"]);
+        assert!(!p.exists("ran-check") && p.read("model.meta") == "old");
+        let failed = p.folay_fails(&["push"]);
+        let is_killed = last != "false";
+        assert!(is_killed || failed.contains("model: cannot push it"), "{kind}: {failed}");
+        // A round for this layer alone uploads nothing, and the metadata still waits.
+        p.folay(&["push", "mine"]);
+        assert_eq!((sent("NOTES").as_str(), sent("model.meta").as_str()), ("new", "old"), "{kind}");
+        assert_eq!(p.read("model.meta"), "data");
+        assert!(p.folay(&["status"]).contains("model: its upload is not done"));
+        // Undoing the edit leaves the metadata of the version that was not uploaded.
+        p.write("model", "old");
+        p.folay_fails(&["push"]);
+        p.write("online", "");
+        p.write("model", "later");
+        p.folay(&["push"]);
+        assert_eq!((sent("model.meta").as_str(), p.read("model.meta").as_str()), ("later", "later"), "{kind}");
+        assert!(!p.folay(&["status"]).contains("upload"));
+        assert_eq!(p.path().join("model.meta").is_symlink(), kind == "symlink");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_provider_that_is_not_installed_holds_back_nothing_else() {
+    let (_w, p, _corp, mine) = two(&[], &[("A", "1")], "copy");
+    p.write("model", "data");
+    p.local(
+        &(p.read(".git/folay/config.toml")
+            + "[provider.blob]\noutput = 'path'\nget = ['true']\nput = ['true']\ncheck = ['true']\n\
+               [paths]\nmodel = { from = 'blob' }\n"),
+    );
+    p.folay(&["push"]);
+    p.local(&p.read(".git/folay/config.toml").replace("check = ['true']", "check = ['not-installed']"));
+    p.write("A", "2");
+    assert!(p.folay_fails(&["push"]).contains("model: cannot push it: cannot run not-installed"));
+    assert_eq!(mine.read("A"), "2");
 }
 
 #[test]
