@@ -41,10 +41,10 @@ pub fn file_id(path: &Path) -> std::io::Result<FileId> {
 }
 
 #[cfg(unix)]
-pub use file_id as hardlink_id;
+pub use file_id as link_id;
 
 #[cfg(windows)]
-pub fn hardlink_id(path: &Path) -> std::io::Result<(u64, u64)> {
+pub fn link_id(path: &Path) -> std::io::Result<(u64, u64)> {
     use cap_fs_ext::MetadataExt;
     let meta = cap_std::fs::File::open_ambient(path, cap_std::ambient_authority())?.metadata()?;
     Ok((meta.dev(), meta.ino()))
@@ -1309,10 +1309,8 @@ impl Session {
         let custom_mode = matches!(&access, Access::Custom(spec) if spec.mode.is_some());
         let retiring = self.is_below_leaving(path);
         let step = |action: Option<Action>, hash, version: Option<Hash>, link| {
-            let hardlink = match &link {
-                Some((Link::Hardlink, target)) if action.is_none() => {
-                    Some(hardlink_id(&self.project.root.join(target))?)
-                }
+            let link_id = match &link {
+                Some((_, target)) if action.is_none() => Some(link_id(&self.project.root.join(target))?),
                 _ => None,
             };
             let placed = Placed {
@@ -1320,7 +1318,7 @@ impl Session {
                 version: version.map(|version| (from.holder.clone(), version)),
                 edits: Some(destination.clone()),
                 link,
-                hardlink,
+                link_id,
                 writing: false,
                 custom_mode,
             };
@@ -1455,7 +1453,7 @@ impl Session {
             }
             // A save over a link can undo a write through it, even back to the last hash.
             if *link == Link::Symlink
-                || placed.hardlink.is_some_and(|id| hardlink_id(&self.project.root.join(target)).ok() == Some(id))
+                || placed.link_id.is_some_and(|id| link_id(&self.project.root.join(target)).ok() == Some(id))
             {
                 return false;
             }

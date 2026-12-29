@@ -47,6 +47,18 @@ impl Step {
         }
     }
 
+    /// A save can take the link's name just before it is created. Keep a displaced file only
+    /// if its bytes are not already at the other end of that link.
+    fn layer_has(&self, old: &Content) -> bool {
+        let Some(Action::Link(_, target)) = &self.action else { return false };
+        let read = || {
+            let folder = Files::open(target.parent()?).ok()?;
+            let file = RelPath::parse(target.file_name()?.to_str()?).ok()?;
+            folder.read(&file).ok()?
+        };
+        read().as_ref() == Some(old)
+    }
+
     fn carry_out(&mut self, files: &Files) -> Result<()> {
         let Some(action) = &self.action else { return Ok(()) };
         let mut put = || match action {
@@ -61,13 +73,14 @@ impl Step {
                 };
                 if *link == Link::Hardlink {
                     pass_on();
-                    if let Some(placed) = &mut self.placed {
-                        placed.hardlink = Some(crate::session::hardlink_id(target)?);
-                    }
-                    return files.link(&self.path, *link, target);
+                    files.link(&self.path, *link, target)?;
+                } else {
+                    files.link(&self.path, *link, target)?;
+                    pass_on();
                 }
-                files.link(&self.path, *link, target)?;
-                pass_on();
+                if let Some(placed) = &mut self.placed {
+                    placed.link_id = Some(crate::session::link_id(target)?);
+                }
                 Ok(())
             }
             Action::Remove => Ok(()),
@@ -129,7 +142,9 @@ pub fn apply(files: &Files, state: &mut State, steps: Vec<Step>, quiet: bool) ->
                     None => state.placed.remove(&step.path),
                 };
             }
-            if let Some(Overtaken(old)) = error.downcast_ref() {
+            if let Some(Overtaken(old)) = error.downcast_ref()
+                && !step.layer_has(old)
+            {
                 state.keep_overtaken(&step.path, old)?;
             }
             failed.push((step.path, error));

@@ -842,3 +842,25 @@ fn a_folder_is_not_taken_over_before_its_files_are_saved() {
     assert_eq!(p.read("notes/a"), "here first");
     assert_eq!(p.read(".git/folay/set-aside/mine/notes/a"), "layer");
 }
+
+#[test]
+fn an_atomic_undo_after_a_local_pull_does_not_publish_the_discarded_text() {
+    for place in ["symlink", "hardlink"] {
+        let w = World::new();
+        let url = w.remote("mine", &[("app/A", "1\n2\n3\n4\n5\n")]);
+        let checkout = w.checkout(&url, "mine");
+        let p = w.project("app");
+        p.local(&format!(
+            "stack=['mine']\n[layer.mine]\nfrom='../mine'\ndir='app'\nplace='{place}'\npull=['change']\n"
+        ));
+        p.folay(&["pull"]);
+        let keep = "one\n2\n3\n4\n5\n";
+        p.write("A", keep);
+        p.folay(&["sync", "--on", "change"]);
+        p.write("A", "one\n2\n3\n4\ndiscard\n");
+        p.replace("A", keep);
+        p.folay(&["sync"]);
+        assert_eq!(p.read("A"), keep, "{place}");
+        assert_eq!(checkout.git(&["show", "origin/main:app/A"]), keep.trim_end());
+    }
+}

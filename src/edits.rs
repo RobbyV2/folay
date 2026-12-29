@@ -470,20 +470,21 @@ impl Session {
         version: &Hash,
         own: Option<&Content>,
     ) -> Result<bool> {
-        if !self.state.placed.get(path).is_some_and(|placed| placed.link.is_some() && placed.hash == *version) {
+        let Some(Placed { link: Some((_, target)), hash, link_id, .. }) = self.state.placed.get(path) else {
+            return Ok(false);
+        };
+        if hash != version {
             return Ok(false);
         }
         let Some(history) = self.layer(name)?.source.history() else { return Ok(true) };
-        let committed = history.committed(&BTreeSet::from([path.clone()]))?;
-        let head = committed.get(path);
-        if head == own {
-            return Ok(false);
+        // Another project can merge commits into this checkout. It replaces the source file while
+        // a local write through the link keeps it, even if both changes produce uncommitted text.
+        if history.kind == source::Kind::Checkout
+            && let Some(id) = link_id
+        {
+            return Ok(crate::session::link_id(&self.project.root.join(target)).ok().as_ref() == Some(id));
         }
-        // Another project can pull into the same checkout and merge a change into our uncommitted
-        // file. In that case only the earlier, visible version is a base for an atomic save.
-        Ok(history.kind != source::Kind::Checkout
-            || head.is_some_and(|head| head.hash() == *version)
-            || self.state.base(version)?.is_none())
+        Ok(history.committed(&BTreeSet::from([path.clone()]))?.get(path) != own)
     }
 
     /// Makes a layer have nothing at a path from the next push on, unless it has another version by then than the one
@@ -533,7 +534,7 @@ impl Session {
         let custom_mode = self.has_custom_mode(path);
         let hash = if custom_mode { content.bytes_hash() } else { content.hash() };
         let placed =
-            Placed { hash, version, edits: Some(edits), link: None, hardlink: None, writing: false, custom_mode };
+            Placed { hash, version, edits: Some(edits), link: None, link_id: None, writing: false, custom_mode };
         self.state.placed.insert(path.clone(), placed);
     }
 

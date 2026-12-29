@@ -141,9 +141,9 @@ pub struct Placed {
     /// The file in a layer that the path is a link to, from the project folder if it is below it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<(Link, PathBuf)>,
-    /// The file both names had, to tell which one was replaced when a hardlink breaks.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hardlink: Option<(u64, u64)>,
+    /// The source file behind a link. Writing through the link preserves its identity, replacing it does not.
+    #[serde(alias = "hardlink", skip_serializing_if = "Option::is_none")]
+    pub link_id: Option<(u64, u64)>,
     /// Set while a new version is being written. If that was interrupted, the file has the beginning of it.
     pub writing: bool,
     /// Set when `access.mode` controlled this file's mode, so removing the rule does not turn the mode into an edit.
@@ -153,7 +153,7 @@ pub struct Placed {
 
 impl Placed {
     pub fn generated(hash: Hash) -> Self {
-        Self { hash, version: None, edits: None, link: None, hardlink: None, writing: false, custom_mode: false }
+        Self { hash, version: None, edits: None, link: None, link_id: None, writing: false, custom_mode: false }
     }
 
     pub fn without_stamp(&self) -> Self {
