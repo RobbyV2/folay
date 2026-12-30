@@ -369,14 +369,14 @@ fn a_clash_in_a_layer_that_gets_no_edits_waits_for_a_person() {
     for name in ["a", "b"] {
         let c = w.checkout(&w.url(name), &format!("{name}-work"));
         c.write("A", &TEXT.replace('1', name));
-        c.write(name, name);
+        c.write(&format!("from-{name}"), name);
         c.publish(name);
     }
     assert!(p.folay_fails(&["sync"]).contains("Merge them with: folay pull team"));
-    assert_eq!((p.read("A"), p.read("a").as_str()), (TEXT.replace('1', "a"), "a"));
+    assert_eq!((p.read("A"), p.read("from-a").as_str()), (TEXT.replace('1', "a"), "a"));
     assert!(!p.exists(".git/folay/saved"));
     let error = p.folay_fails(&["pull", "team"]);
-    assert!(error.contains("layers/team, then mark it with: folay git -l team add :/A"), "{error}");
+    assert!(error.contains("team, then mark it with: folay git -l team add :/A"), "{error}");
     // The project's file is another one, and an edit there goes to the other layer.
     p.folay(&["git", "-l", "team", "add", ":/A"]);
     assert!(p.folay_fails(&["push", "team"]).contains("A still has the marks of a clash"));
@@ -384,7 +384,7 @@ fn a_clash_in_a_layer_that_gets_no_edits_waits_for_a_person() {
     p.at(".git/folay/layers/team").write("A", "both\n");
     p.folay(&["git", "-l", "team", "add", ":/A"]);
     p.folay(&["push", "team"]);
-    assert_eq!((p.read("A").as_str(), p.read("b").as_str(), tip(&w, "a")), ("both\n", "b", tip(&w, "b")));
+    assert_eq!((p.read("A").as_str(), p.read("from-b").as_str(), tip(&w, "a")), ("both\n", "b", tip(&w, "b")));
     assert_eq!(mine.path().read_dir().unwrap().count(), 1);
 }
 

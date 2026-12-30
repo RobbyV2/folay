@@ -33,11 +33,12 @@ jobs:
       - run: shellcheck packaging/*.sh
 
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}, ${{ matrix.tests }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        tests: ["remotes::", "--skip remotes::"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
@@ -51,7 +52,7 @@ jobs:
           pipx install dvc
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked -- ${{ matrix.tests }}
 
   oldest-git:
     name: Test (git 2.27.0)
