@@ -1,0 +1,186 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Result, anyhow};
+
+use super::{Message, Timer, Watch, Watched, apart, speaking_for};
+use crate::cleanup::{Event, Job};
+use crate::path::RelPath;
+use crate::remove;
+
+#[cfg(unix)]
+pub(super) fn signals(sender: std::sync::mpsc::Sender<Message>) -> Result<()> {
+    use signal_hook::consts::{SIGUSR1, SIGUSR2};
+    let mut signals = signal_hook::iterator::Signals::new([SIGUSR1, SIGUSR2])?;
+    std::thread::spawn(move || {
+        for signal in signals.forever() {
+            let name = if signal == SIGUSR1 { "signal:usr1" } else { "signal:usr2" };
+            if sender.send(Message::Signal(Event::Signal(name.to_owned()))).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(())
+}
+
+struct Alarm {
+    event: Event,
+    timer: Option<Timer>,
+    /// Presence fires once on entry, even if the file is then written many times.
+    matched: bool,
+}
+
+struct Task {
+    job: Job,
+    alarms: Vec<Alarm>,
+}
+
+#[derive(Default)]
+pub(super) struct Schedule {
+    tasks: BTreeMap<String, Task>,
+    pub(super) running: Option<String>,
+}
+
+impl Alarm {
+    fn check(&mut self, root: &Path, now: SystemTime, wait: Duration) -> Result<()> {
+        let (Event::Present(path) | Event::Absent(path)) = &self.event else { return Ok(()) };
+        let matched = path.join_to(root).try_exists()? == matches!(self.event, Event::Present(_));
+        if self.matched != matched {
+            self.timer = matched.then_some(Timer { since: now, wait });
+            self.matched = matched;
+        }
+        Ok(())
+    }
+
+    fn new(job: &Job, event: &Event, root: &Path, now: SystemTime) -> Result<Self> {
+        let wait = match event {
+            Event::Startup => Some(Duration::ZERO),
+            Event::Interval(wait) => Some(*wait),
+            Event::Idle if let Some((path, idle)) = job.idle() => remove::modified(root, path)?.map(|modified| {
+                now.duration_since(modified)
+                    .map_or_else(|later| idle.saturating_add(later.duration()), |age| idle.saturating_sub(age))
+            }),
+            _ => None,
+        };
+        let mut alarm =
+            Self { event: event.clone(), timer: wait.map(|wait| Timer { since: now, wait }), matched: false };
+        alarm.check(root, now, Duration::ZERO)?;
+        Ok(alarm)
+    }
+}
+
+impl Schedule {
+    pub(super) fn load(&mut self, jobs: &BTreeMap<String, Job>, root: &Path, now: SystemTime) -> Result<()> {
+        self.tasks.retain(|name, task| jobs.get(name) == Some(&task.job));
+        let mut errors = Vec::new();
+        for (name, job) in jobs {
+            if job.on.is_empty() || self.tasks.contains_key(name) {
+                continue;
+            }
+            let alarms = job.on.iter().map(|event| Alarm::new(job, event, root, now)).collect::<Result<_>>();
+            match alarms {
+                Ok(alarms) => {
+                    self.tasks.insert(name.clone(), Task { job: job.clone(), alarms });
+                }
+                Err(error) => errors.push(format!("{name}: {error:#}")),
+            }
+        }
+        if errors.is_empty() { Ok(()) } else { Err(anyhow!(errors.join("\n"))) }
+    }
+
+    pub(super) fn fire(&mut self, event: &Event, now: SystemTime) {
+        for alarm in self.tasks.values_mut().flat_map(|task| &mut task.alarms) {
+            if alarm.event == *event {
+                alarm.timer = Some(Timer { since: now, wait: Duration::ZERO });
+            }
+        }
+    }
+
+    pub(super) fn see(&mut self, root: &Path, name: &RelPath, now: SystemTime, wait: Duration) -> Result<()> {
+        let touches = |path: &RelPath| path == name || name.is_below(path) || path.is_below(name);
+        for task in self.tasks.values_mut() {
+            for alarm in &mut task.alarms {
+                match &alarm.event {
+                    Event::Change(path) if touches(path) => alarm.timer = Some(Timer { since: now, wait }),
+                    Event::Present(path) | Event::Absent(path) if path == name || path.is_below(name) => {
+                        alarm.check(root, now, wait)?;
+                    }
+                    Event::Idle
+                        if let Some((path, idle)) = task.job.idle()
+                            && touches(path) =>
+                    {
+                        alarm.timer = Some(Timer { since: now, wait: idle });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// At most one cleanup per project at once. Coalesce simultaneous triggers of the same job.
+    fn next(&mut self, now: SystemTime) -> (Option<Duration>, Option<(String, Event)>) {
+        if self.running.is_some() {
+            return (None, None);
+        }
+        let mut left = None;
+        for (name, task) in &mut self.tasks {
+            let mut fired = None;
+            for alarm in &mut task.alarms {
+                let Some(timer) = alarm.timer else { continue };
+                let wait = timer.left(now);
+                if wait.is_zero() {
+                    fired.get_or_insert_with(|| alarm.event.clone());
+                    alarm.timer = None;
+                } else {
+                    left = Some(left.unwrap_or(wait).min(wait));
+                }
+            }
+            if let Some(event) = fired {
+                self.running = Some(name.clone());
+                return (None, Some((name.clone(), event)));
+            }
+        }
+        (left, None)
+    }
+}
+
+impl Watched {
+    pub(super) fn clean_due(&mut self, watch: &Watch, now: SystemTime) -> Option<Duration> {
+        let (left, due) = self.cleanup.next(now);
+        let Some((name, event)) = due else { return left };
+        let (sender, children) = (watch.sender.clone(), watch.children.clone());
+        let (root, set) = (self.project.root.clone(), watch.cli.set.clone());
+        std::thread::spawn(move || {
+            let result = speaking_for(&root, || {
+                let args = ["clean", "--on", &event.to_string(), "--", &name];
+                apart(&children, &root, &set, |command| {
+                    command.args(args);
+                })
+            });
+            let _ = sender.send(Message::Cleaned(root, result));
+        });
+        None
+    }
+
+    pub(super) fn cleaned(&mut self, result: Result<Vec<String>>) {
+        // Count intervals from completion so a slow first job cannot starve the rest.
+        if let Some(name) = self.cleanup.running.take()
+            && let Some(task) = self.cleanup.tasks.get_mut(&name)
+        {
+            for alarm in &mut task.alarms {
+                if let Event::Interval(wait) = alarm.event
+                    && alarm.timer.is_none()
+                {
+                    alarm.timer = Some(Timer { since: SystemTime::now(), wait });
+                }
+            }
+        }
+        self.wake.wait = Duration::ZERO;
+        match result {
+            Ok(lines) => speaking_for(&self.project.root, || lines.iter().for_each(|line| eprintln!("{line}"))),
+            Err(error) => self.complain(&error),
+        }
+    }
+}

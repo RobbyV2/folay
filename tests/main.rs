@@ -3,6 +3,7 @@
 mod audit;
 mod auth;
 mod auto;
+mod cleanup;
 mod config;
 mod devices;
 mod e2e;

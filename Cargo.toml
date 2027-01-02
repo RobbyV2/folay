@@ -41,6 +41,7 @@ walkdir = "2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
+signal-hook = "0.3"
 uzers = "0.12"
 
 [lints.rust]

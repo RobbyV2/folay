@@ -118,7 +118,7 @@ pub struct Rules {
 }
 
 impl Rules {
-    fn parse(paths: &BTreeMap<String, Rule>, providers: &BTreeMap<String, Provider>) -> Result<Self> {
+    pub(crate) fn parse(paths: &BTreeMap<String, Rule>, providers: &BTreeMap<String, Provider>) -> Result<Self> {
         // Provider scratch paths default to `layers = []`. An explicit path rule wins.
         let mut effective = paths.clone();
         for rule in paths.values() {

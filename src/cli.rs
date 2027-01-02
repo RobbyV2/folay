@@ -47,6 +47,40 @@ pub enum Command {
     /// Use this folder as an overlay target without creating a .git directory
     Init,
 
+    /// List cleanup jobs, or run the selected jobs once
+    ///
+    /// Configure [cleanup.NAME] with one action. With no "on" list the job runs by
+    /// name only. Conditions (idle, present, absent and check) still apply by hand.
+    /// Set watch="path" for idle time on another path or with a command.
+    /// Watch for startup, commit, checkout, intervals, idle, change:PATH, present:PATH,
+    /// absent:PATH and Unix signal:usr1 or signal:usr2. Use event:NAME for other tools.
+    /// A check exits 0 to proceed, 1 to skip. Commands are argument lists run in the project.
+    #[command(after_long_help = r#"Examples:
+  folay config --to local cleanup.scratch '{remove="scratch", idle="7d", on=["idle"]}'
+  folay --dry-run clean scratch
+  folay clean --on event:finished
+  folay --dry-run watch .
+
+  [cleanup.cache]
+  remove = "output"
+  present = ".allow-clean"
+  on = ["present:.allow-clean", "signal:usr1"]
+
+  [cleanup.rotate]
+  run = ["my-tool", "rotate"]
+  check = ["my-tool", "ready"]
+  on = ["event:finished", "1d"]"#)]
+    Clean {
+        /// Jobs to run (no names lists them)
+        names: Vec<String>,
+        /// Fire one configured event, for example event:finished
+        #[arg(long)]
+        on: Option<String>,
+        /// Explicitly run every job, including manual jobs
+        #[arg(long, conflicts_with_all = ["names", "on"])]
+        all: bool,
+    },
+
     /// Started by git, for paths in .git/info/attributes
     #[command(hide = true)]
     Filter { side: Side, path: String },

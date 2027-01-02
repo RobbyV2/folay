@@ -7,6 +7,7 @@ macro_rules! eprintln {
 }
 
 mod access;
+mod cleanup;
 mod cli;
 mod commands;
 mod config;
@@ -20,6 +21,7 @@ mod path;
 mod place;
 mod plan;
 mod project;
+mod remove;
 mod service;
 mod session;
 mod source;
@@ -65,6 +67,7 @@ fn main() -> ExitCode {
 
 fn run(cli: &Cli) -> Result<ExitCode> {
     match &cli.command {
+        Command::Clean { names, on, all } => cleanup::clean(cli, names, on.as_deref(), *all)?,
         Command::Init => Project::init(&Git::find()?, &cli.folder, cli.dry_run)?,
         Command::Filter { side, path } => {
             let git = Git::find()?;

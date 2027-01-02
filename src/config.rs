@@ -69,6 +69,7 @@ pub struct Config<A = Accept> {
     pub paths: BTreeMap<String, Rule>,
     pub env: BTreeMap<EnvKey, String>,
     pub provider: BTreeMap<String, Provider>,
+    pub cleanup: BTreeMap<String, crate::cleanup::Job>,
     /// Projects or globs watched by `folay watch` when no path argument is given.
     pub projects: Vec<String>,
     /// Whether the rounds of `folay watch` get a process of their own.
@@ -323,7 +324,7 @@ impl<'de> Deserialize<'de> for Trigger {
 }
 
 /// Parses an interval such as `30s`, `15m`, `1h`, `2h30m`, or `1d`.
-fn parse_duration(text: &str) -> Result<Duration> {
+pub(crate) fn parse_duration(text: &str) -> Result<Duration> {
     ensure!(!text.is_empty(), "empty trigger; expected checkout, commit, change or an interval such as 15m");
     let mut total_secs: u64 = 0;
     let mut digits = String::new();

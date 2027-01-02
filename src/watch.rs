@@ -1,3 +1,5 @@
+mod cleanup;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -11,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use globset::GlobBuilder;
-use notify::event::{MetadataKind, ModifyKind};
+use notify::event::{CreateKind, MetadataKind, ModifyKind};
 use notify::{Event, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher};
 use walkdir::WalkDir;
 
@@ -31,8 +33,10 @@ use crate::state::{Edited, Holder, State};
 use crate::sync::{Due, Via, end_on_signal, may_start, speaking_for, sync};
 use crate::template::Engine;
 
-/// Between two looks at the user config, the projects it names and their settings.
+/// Between two searches for new projects or folders.
 const LOOK: Duration = Duration::from_secs(30);
+/// Fall back to a full discovery even if every named folder is still watched.
+const RECHECK: Duration = Duration::from_mins(5);
 /// Between two rounds for `change` where news raise no file event, as in a remote.
 const ASK: Duration = Duration::from_mins(1);
 const FIRST_RETRY: Duration = Duration::from_secs(5);
@@ -42,6 +46,9 @@ enum Message {
     /// Something happened in or for the project of this folder.
     File(PathBuf, notify::Result<Event>),
     Settings,
+    #[cfg(unix)]
+    Signal(crate::cleanup::Event),
+    Cleaned(PathBuf, Result<Vec<String>>),
     Done(PathBuf, Round, Result<Vec<String>>),
     Stop,
 }
@@ -112,10 +119,12 @@ pub fn watch(cli: &Cli, paths: &[PathBuf], debounce_ms: u64) -> Result<()> {
     let (sender, receiver) = mpsc::channel();
     let debounce = Duration::from_millis(debounce_ms);
     let mut watch = Watch { cli, git: Git::find()?, debounce, isolate: false, children: Children::default(), sender };
-    let mut found = watch.find(paths, true)?;
+    let (mut found, mut direct) = watch.find(paths, true)?;
     if cli.dry_run {
         return watch.preview(&found);
     }
+    #[cfg(unix)]
+    cleanup::signals(watch.sender.clone())?;
     let stop = watch.sender.clone();
     #[cfg(unix)]
     let children = watch.children.clone();
@@ -129,7 +138,7 @@ pub fn watch(cli: &Cli, paths: &[PathBuf], debounce_ms: u64) -> Result<()> {
         let _ = stop.send(Message::Stop);
     })?;
     let (user, settings) = (user_config_dir()?, watch.sender.clone());
-    let _listener = user.is_dir().then(|| {
+    let listener = user.is_dir().then(|| {
         listen(&user, RecursiveMode::NonRecursive, move |_| {
             let _ = settings.send(Message::Settings);
         })
@@ -139,11 +148,27 @@ pub fn watch(cli: &Cli, paths: &[PathBuf], debounce_ms: u64) -> Result<()> {
     loop {
         watch.follow(&found, &mut projects, &mut said);
         let mut look = Timer { since: SystemTime::now(), wait: LOOK };
-        while !look.is_over(SystemTime::now()) {
+        let recheck = Timer { since: look.since, wait: RECHECK };
+        loop {
             let now = SystemTime::now();
+            if look.is_over(now) {
+                if look.wait.is_zero()
+                    || !direct
+                    || recheck.is_over(now)
+                    || listener.as_ref().is_none_or(Result::is_err) && user.is_dir()
+                    || projects.len() != found.len()
+                    || !projects.values().all(Watched::intact)
+                {
+                    break;
+                }
+                look.since = now;
+            }
             let mut wait = look.left(now);
             for project in projects.values_mut().filter(|project| !project.is_lost) {
-                wait = wait.min(project.advance(&watch, now));
+                if project.wake.is_over(now) {
+                    project.wake = Timer { since: now, wait: project.advance(&watch, now) };
+                }
+                wait = wait.min(project.wake.left(now));
             }
             let first = receiver.recv_timeout(wait).ok();
             let now = SystemTime::now();
@@ -153,6 +178,9 @@ pub fn watch(cli: &Cli, paths: &[PathBuf], debounce_ms: u64) -> Result<()> {
                     Message::File(root, event) => {
                         if let Some(project) = projects.get_mut(&root) {
                             project.see(&watch, event, now);
+                            if project.is_lost && !project.is_running() {
+                                look.wait = Duration::ZERO;
+                            }
                         }
                     }
                     Message::Done(root, round, result) => {
@@ -163,14 +191,29 @@ pub fn watch(cli: &Cli, paths: &[PathBuf], debounce_ms: u64) -> Result<()> {
                             }
                         }
                     }
+                    #[cfg(unix)]
+                    Message::Signal(event) => {
+                        for project in projects.values_mut() {
+                            project.cleanup.fire(&event, now);
+                            project.wake.wait = Duration::ZERO;
+                        }
+                    }
+                    Message::Cleaned(root, result) => {
+                        if let Some(project) = projects.get_mut(&root) {
+                            project.cleaned(result);
+                        }
+                    }
                     Message::Settings => look.wait = Duration::ZERO,
                     Message::Stop => return finish_all(&receiver, &mut projects),
                 }
             }
         }
         match watch.find(paths, false) {
-            Ok(roots) => found = roots,
-            Err(error) => complain(&mut said, &user, &error),
+            Ok(roots) => (found, direct) = roots,
+            Err(error) => {
+                direct = false;
+                complain(&mut said, &user, &error);
+            }
         }
     }
 }
@@ -178,10 +221,12 @@ pub fn watch(cli: &Cli, paths: &[PathBuf], debounce_ms: u64) -> Result<()> {
 /// Starts nothing new and waits for the rounds that are running.
 fn finish_all(receiver: &Receiver<Message>, projects: &mut BTreeMap<PathBuf, Watched>) -> Result<()> {
     while projects.values().any(Watched::is_running) {
-        if let Message::Done(root, round, result) = receiver.recv()?
-            && let Some(project) = projects.get_mut(&root)
-        {
-            project.finish(&round, result, SystemTime::now());
+        match receiver.recv()? {
+            Message::Done(root, round, result) if let Some(project) = projects.get_mut(&root) => {
+                project.finish(&round, result, SystemTime::now());
+            }
+            Message::Cleaned(root, result) if let Some(project) = projects.get_mut(&root) => project.cleaned(result),
+            _ => {}
         }
     }
     Ok(())
@@ -198,7 +243,7 @@ fn complain(said: &mut BTreeSet<(PathBuf, String)>, at: &Path, error: &anyhow::E
 impl Watch<'_> {
     /// Reads the user config again and finds the projects with an overlay that `paths` names, or else its list, or the
     /// current one.
-    fn find(&mut self, paths: &[PathBuf], starting: bool) -> Result<BTreeMap<PathBuf, Project>> {
+    fn find(&mut self, paths: &[PathBuf], starting: bool) -> Result<(BTreeMap<PathBuf, Project>, bool)> {
         let config = Places::user_config(&self.cli.set)?;
         self.isolate = config.isolate;
         let found = if !paths.is_empty() {
@@ -214,7 +259,19 @@ impl Watch<'_> {
                 Err(_) => BTreeMap::new(),
             }
         };
-        Ok(overlays(found, &config))
+        let found = overlays(found, &config);
+        // A glob, a parent to search or a missing project can find new matches on the next look.
+        let known = |name: &OsStr| {
+            files::expand_tilde(&self.cli.folder, &name.to_string_lossy()).is_ok_and(|path| found.contains_key(&path))
+        };
+        let direct = if !paths.is_empty() {
+            paths.iter().all(|name| known(name.as_os_str()))
+        } else if !config.projects.is_empty() {
+            config.projects.iter().all(|name| known(OsStr::new(name)))
+        } else {
+            known(OsStr::new("."))
+        };
+        Ok((found, direct))
     }
 
     fn follow(
@@ -230,6 +287,7 @@ impl Watch<'_> {
         for (root, project) in found {
             if let Some(watched) = projects.get_mut(root) {
                 watched.stale = true;
+                watched.wake.wait = Duration::ZERO;
                 continue;
             }
             match Watched::new(self, project.clone()) {
@@ -248,6 +306,7 @@ impl Watch<'_> {
         for (root, project) in found {
             println!("Would watch {} (debounce {}ms)", root.display(), self.debounce.as_millis());
             let loaded = Loaded::new(&Places::of(project)?, &self.cli.set)?;
+            crate::cleanup::preview(&loaded.config.cleanup);
             for (name, layer) in loaded.layers() {
                 for (key, flow, trigger) in layer.triggers() {
                     let what = match &key {
@@ -275,6 +334,7 @@ struct Watched {
     outside: BTreeMap<PathBuf, Outside>,
     /// The folders of layers that have `change`.
     sources: BTreeSet<PathBuf>,
+    looking: bool,
     /// The layers that get an edit as soon as it is saved, by the remote that they send it to.
     push: BTreeMap<RemoteKey, BTreeSet<LayerName>>,
     /// The path rules, without any layer.
@@ -284,6 +344,9 @@ struct Watched {
     /// The saved edits that fired `change` for each remote.
     edits: BTreeMap<RemoteKey, Edits>,
     head: Head,
+    /// Events for another project leave this one asleep until its next deadline.
+    wake: Timer,
+    cleanup: cleanup::Schedule,
     /// Set when the settings or HEAD may have changed.
     stale: bool,
     /// The triggers that layers name, with a timer for those that nothing else fires.
@@ -314,6 +377,8 @@ impl Watched {
         })?;
         let mut new = Self {
             head: Head::read(&watch.git, &project),
+            cleanup: cleanup::Schedule::default(),
+            wake: Timer { since: SystemTime::now(), wait: Duration::ZERO },
             ids: ids(&project)?,
             is_lost: false,
             _lock: lock,
@@ -321,6 +386,7 @@ impl Watched {
             watcher,
             outside: BTreeMap::new(),
             sources: BTreeSet::new(),
+            looking: false,
             push: BTreeMap::new(),
             plan: Plan::default(),
             records: None,
@@ -337,7 +403,18 @@ impl Watched {
     }
 
     fn is_running(&self) -> bool {
-        self.wanted.values().any(|pending| pending.running)
+        self.cleanup.running.is_some() || self.wanted.values().any(|pending| pending.running)
+    }
+
+    fn intact(&self) -> bool {
+        !self.is_lost
+            && !self.looking
+            && self.said.is_empty()
+            && ids(&self.project).is_ok_and(|ids| ids == self.ids)
+            && self
+                .outside
+                .iter()
+                .all(|(path, outside)| outside.is_watched && file_id(path).is_ok_and(|id| id == outside.id))
     }
 
     fn complain(&mut self, error: &anyhow::Error) {
@@ -353,6 +430,7 @@ impl Watched {
             Some(round) => self.clocks.contains_key(round),
         };
         if has_use {
+            self.wake.wait = Duration::ZERO;
             let pending = self.wanted.entry(round).or_default();
             pending.quiet = Some(Timer { since: now, wait });
             pending.latest.get_or_insert(Timer { since: now, wait: wait.saturating_mul(5) });
@@ -365,13 +443,17 @@ impl Watched {
 
     /// The same for every remote.
     fn fire(&mut self, trigger: Trigger, now: SystemTime, wait: Duration) {
-        let named: BTreeSet<_> = self.clocks.keys().filter(|(fired, _)| *fired == trigger).cloned().collect();
-        for round in &named | &BTreeSet::from([(trigger, None)]) {
+        if let Trigger::Git(event) = trigger {
+            self.cleanup.fire(&crate::cleanup::Event::Git(event), now);
+        }
+        self.want(Some((trigger, None)), now, wait);
+        let named = self.clocks.keys().filter(|(fired, key)| *fired == trigger && key.is_some());
+        for round in named.cloned().collect::<Vec<_>>() {
             self.want(Some(round), now, wait);
         }
     }
 
-    fn records(&mut self) -> &Records {
+    fn records(&mut self) -> &mut Records {
         self.records.get_or_insert_with(|| Records::read(&self.project).unwrap_or_default())
     }
 
@@ -381,14 +463,18 @@ impl Watched {
             self.refresh(watch, now);
         }
         if let Some((_, folders)) = self.appeared.take_if(|(timer, _)| timer.is_over(now))
-            && folders.iter().any(|folder| self.holds_overlay(folder))
+            && folders
+                .iter()
+                .filter(|dir| !dir.ancestors().skip(1).any(|parent| folders.contains(parent)))
+                .any(|folder| self.holds_overlay(folder))
         {
             self.want(None, now, Duration::ZERO);
         }
+        let cleanup = self.clean_due(watch, now);
         self.note_edits(now);
-        for (round, clock) in self.clocks.clone() {
-            let round = Some(round);
-            if clock.is_some_and(|clock| clock.is_over(now)) && !self.wanted.contains_key(&round) {
+        let due = self.clocks.iter().filter(|(_, clock)| clock.is_some_and(|timer| timer.is_over(now)));
+        for round in due.map(|(key, _)| Some(key.clone())).collect::<Vec<_>>() {
+            if !self.wanted.contains_key(&round) {
                 self.want(round, now, Duration::ZERO);
             }
         }
@@ -404,7 +490,7 @@ impl Watched {
                     let idle = self.clocks.iter().filter(|(round, _)| is_idle(round));
                     let look = self.appeared.as_ref().map(|(timer, _)| *timer);
                     let timers = idle.filter_map(|(_, clock)| *clock).chain(look).map(|timer| timer.left(now));
-                    return timers.chain(next.map(|(left, _)| left)).min().unwrap_or(LOOK);
+                    return timers.chain(cleanup).chain(next.map(|(left, _)| left)).min().unwrap_or(RECHECK);
                 }
             }
         }
@@ -412,6 +498,10 @@ impl Watched {
 
     /// An edit fires `change` once it is saved, whoever saved it.
     fn note_edits(&mut self, now: SystemTime) {
+        if self.push.is_empty() || self.records().noted {
+            return;
+        }
+        self.records().noted = true;
         for (remote, layers) in self.push.clone() {
             let round = Some((Trigger::Change, remote.clone()));
             if self.wanted.get(&round).is_some_and(|pending| pending.running) {
@@ -453,6 +543,7 @@ impl Watched {
     }
 
     fn finish(&mut self, round: &Round, result: Result<Vec<String>>, now: SystemTime) {
+        self.wake.wait = Duration::ZERO;
         self.records = None;
         let Some(pending) = self.wanted.get_mut(round) else { return };
         pending.running = false;
@@ -494,6 +585,7 @@ impl Watched {
     }
 
     fn see(&mut self, watch: &Watch, event: notify::Result<Event>, now: SystemTime) {
+        self.wake.wait = Duration::ZERO;
         let event = match event {
             Ok(event) => event,
             Err(error) => {
@@ -529,9 +621,13 @@ impl Watched {
             if self.stale {
                 self.refresh(watch, now);
             }
+            if let Err(error) = self.cleanup.see(&self.project.root, &name, now, watch.debounce) {
+                self.complain(&error);
+            }
             if self.is_overlay(&name) {
                 self.want(None, now, watch.debounce);
-            } else if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_)))
+            } else if !matches!(event.kind, EventKind::Create(CreateKind::File))
+                && matches!(event.kind, EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_)))
                 && path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
             {
                 let look = Timer { since: now, wait: watch.debounce };
@@ -545,7 +641,9 @@ impl Watched {
         let Project { shared, git_dir, common_dir, .. } = &self.project;
         let is_ref = |dir: &PathBuf| {
             path.strip_prefix(dir).is_ok_and(|name| {
-                name == Path::new("HEAD") || name == Path::new("packed-refs") || name.starts_with("refs")
+                matches!(name.to_str(), Some("HEAD" | "config" | "config.worktree" | "packed-refs"))
+                    || name.starts_with("reftable")
+                    || self.head.branch.as_ref().is_some_and(|branch| Path::new(branch).starts_with(name))
             })
         };
         *path == shared.join("config.toml")
@@ -556,7 +654,7 @@ impl Watched {
     /// Whether an edit at a path can be one for the overlay.
     fn is_overlay(&mut self, path: &RelPath) -> bool {
         let placed = &self.records().placed;
-        let is_placed = placed.contains(path) || path.folders().any(|folder| placed.contains(&folder));
+        let is_placed = path.is_within(|name| placed.contains(name));
         !self.plan.is_generated(path)
             && (is_placed
                 || path.as_str() == CONFIG
@@ -566,7 +664,11 @@ impl Watched {
     }
 
     fn holds_overlay(&mut self, folder: &Path) -> bool {
-        let entries = WalkDir::new(folder).into_iter().filter_entry(|entry| entry.file_name() != ".git").flatten();
+        let entries = WalkDir::new(folder)
+            .follow_root_links(false)
+            .into_iter()
+            .filter_entry(|entry| entry.file_name() != ".git")
+            .flatten();
         let root = self.project.root.clone();
         entries.filter_map(|entry| below(&root, entry.path())).any(|path| self.is_overlay(&path))
     }
@@ -596,6 +698,9 @@ impl Watched {
 
     fn read_settings(&mut self, watch: &Watch, now: SystemTime) -> Result<()> {
         let mut loaded = Loaded::new(&Places::of(&self.project)?, &watch.cli.set)?;
+        if let Err(error) = self.cleanup.load(&loaded.config.cleanup, &self.project.root, now) {
+            self.complain(&error);
+        }
         // A plan without layers has no file for such a rule, and none of its paths is edited.
         let own = Some(GeneratorSpec::Template(TemplateRef::Own(true)));
         loaded.config.paths.retain(|_, rule| !matches!(rule, Rule::On(treatment) if treatment.generator == own));
@@ -604,13 +709,23 @@ impl Watched {
         let engine = Engine::new(&self.project.names(&watch.git)?, &loaded.config.env);
         let has_change = |layer: &Layer| layer.triggers().any(|(_, _, trigger)| *trigger == Trigger::Change);
         let changing = loaded.layers().filter(|(_, layer)| has_change(layer));
-        let (folders, asks): (Vec<_>, Vec<_>) =
-            changing.map(|(_, layer)| locate(&watch.git, &self.project, &engine, layer)).unzip();
-        self.push.clear();
-        self.sources = folders.into_iter().flatten().collect();
+        self.sources.clear();
+        self.looking = false;
+        let mut asks = false;
+        for (_, layer) in changing {
+            let (folder, remote) = locate(&watch.git, &self.project, &engine, layer);
+            asks |= remote;
+            if let Some(folder) = folder {
+                if folder.is_dir() {
+                    self.sources.insert(folder);
+                } else {
+                    self.looking = true;
+                }
+            }
+        }
+        let old_push = std::mem::take(&mut self.push);
         let has_missed = self.follow();
-        let asks = asks.contains(&true)
-            || self.sources.iter().any(|source| self.outside.get(source).is_some_and(|there| !there.is_watched));
+        asks |= self.sources.iter().any(|source| self.outside.get(source).is_some_and(|there| !there.is_watched));
 
         let before = std::mem::take(&mut self.clocks);
         for (name, layer) in loaded.layers() {
@@ -628,6 +743,11 @@ impl Watched {
                 let since = before.get(&round).copied().flatten().map_or(now, |clock| clock.since);
                 self.clocks.insert(round, wait.map(|wait| Timer { since, wait }));
             }
+        }
+        if self.push != old_push
+            && let Some(records) = &mut self.records
+        {
+            records.noted = false;
         }
         // What happened before a trigger was known or a folder was watched is still to be sent and fetched.
         for round in self.clocks.keys().cloned().collect::<Vec<_>>() {
@@ -677,13 +797,18 @@ fn sync_apart(
     trigger: Option<Trigger>,
     via: &Via,
 ) -> Result<Vec<String>> {
+    apart(children, root, set, |command| {
+        command.arg("sync").arg("--on").args(trigger.map(|trigger| trigger.to_string()));
+        if let Via::One(key) = via {
+            command.arg(format!("--remote={}", key.as_ref().map_or("", RemoteName::as_str)));
+        }
+    })
+}
+
+fn apart(children: &Children, root: &Path, set: &[String], args: impl FnOnce(&mut Command)) -> Result<Vec<String>> {
     let mut command = Command::new(files::program()?);
-    command.arg("-C").arg(root).args(set.iter().flat_map(|setting| ["-c", setting])).arg("sync");
-    // Without a value it stands for no trigger at all.
-    command.arg("--on").args(trigger.map(|trigger| trigger.to_string()));
-    if let Via::One(key) = via {
-        command.arg(format!("--remote={}", key.as_ref().map_or("", RemoteName::as_str)));
-    }
+    command.arg("-C").arg(root).args(set.iter().flat_map(|setting| ["-c", setting]));
+    args(&mut command);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // The watcher passes a signal of the terminal on, and two of them would break the round off.
     #[cfg(unix)]
@@ -725,8 +850,8 @@ fn locate(git: &Git, project: &Project, engine: &Engine, layer: &Layer) -> (Opti
     let has_remote =
         || git.ask(&Repo::at(&path), &["remote"]).is_ok_and(|names| names.is_some_and(|names| !names.is_empty()));
     let asks = layer.upstream.is_some() || is_checkout && has_remote();
-    let folder = fs::canonicalize(dir.map_or_else(|| path.clone(), |dir| dir.join_to(&path)));
-    (folder.ok().filter(|folder| folder.is_dir()).map(|folder| files::strip_verbatim(&folder)), asks)
+    let folder = dir.map_or_else(|| path.clone(), |dir| dir.join_to(&path));
+    (Some(fs::canonicalize(&folder).map_or(folder, |folder| files::strip_verbatim(&folder))), asks)
 }
 
 /// Reports changes of files below a folder, and not that somebody read them or changed their permissions.
@@ -770,6 +895,7 @@ struct Records {
     /// Both ends of links into layers.
     links: BTreeSet<PathBuf>,
     edits: Edits,
+    noted: bool,
 }
 
 impl Records {
@@ -793,6 +919,7 @@ impl Records {
         let links = links.flat_map(|(path, (_, target))| [path.join_to(&project.root), project.root.join(target)]);
         Ok(Self {
             edits,
+            noted: false,
             links: links.collect(),
             placed: state.placed.keys().chain(state.roots.keys()).cloned().collect(),
         })
@@ -823,13 +950,19 @@ impl Head {
 
 /// A path below a folder, unless it is one of git's own.
 fn below(folder: &Path, path: &Path) -> Option<RelPath> {
-    let parts = path.strip_prefix(folder).ok()?.components().map(|part| part.as_os_str().to_str());
-    RelPath::parse(&parts.collect::<Option<Vec<_>>>()?.join("/")).ok()
+    let name = path.strip_prefix(folder).ok()?;
+    if name.starts_with(".git") {
+        return None;
+    }
+    #[cfg(unix)]
+    return RelPath::parse(name.to_str()?).ok();
+    #[cfg(not(unix))]
+    RelPath::parse(&name.to_str()?.replace('\\', "/")).ok()
 }
 
 /// A stack in the user config is one for every project.
 pub fn overlays(mut found: BTreeMap<PathBuf, Project>, config: &Config) -> BTreeMap<PathBuf, Project> {
-    if config.stack.is_empty() {
+    if config.stack.is_empty() && config.cleanup.is_empty() {
         found.retain(|_, project| project.shared.is_dir());
     }
     found
@@ -908,6 +1041,36 @@ mod tests {
     fn watch(cli: &Cli, sender: Sender<Message>) -> Watch<'_> {
         let (git, children) = (Git::find().unwrap(), Children::default());
         Watch { cli, git, debounce: Duration::ZERO, isolate: false, children, sender }
+    }
+
+    #[test]
+    fn only_an_intact_list_of_explicit_projects_can_skip_discovery() {
+        let (folder, cli) = (tempfile::tempdir().unwrap(), Cli::parse_from(["folay", "watch"]));
+        let mut watch = watch(&cli, mpsc::channel().0);
+        let project = project(&watch.git, folder.path());
+        let root = project.root.clone();
+        let mut watched = Watched::new(&watch, project).unwrap();
+        assert!(watch.find(std::slice::from_ref(&root), true).unwrap().1);
+        assert!(!watch.find(&[root.clone(), root.join("absent")], true).unwrap().1);
+        assert!(watched.intact());
+        watched.wake.wait = RECHECK;
+        let now = SystemTime::now();
+        watched.want(None, now, Duration::ZERO);
+        assert!(watched.wake.is_over(now));
+        watched.see(&watch, Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)), now);
+        assert!(!watched.intact());
+    }
+
+    #[test]
+    fn only_the_current_branch_and_an_actual_switch_wake_git_triggers() {
+        let (folder, cli) = (tempfile::tempdir().unwrap(), Cli::parse_from(["folay", "watch"]));
+        let watch = watch(&cli, mpsc::channel().0);
+        let project = project(&watch.git, folder.path());
+        let git_dir = project.git_dir.clone();
+        let watched = Watched::new(&watch, project).unwrap();
+        assert!(watched.is_setting(&git_dir.join("HEAD")));
+        assert!(watched.is_setting(&git_dir.join(watched.head.branch.as_ref().unwrap())));
+        assert!(!watched.is_setting(&git_dir.join("refs/remotes/origin/main")));
     }
 
     #[test]
