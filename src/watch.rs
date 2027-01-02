@@ -515,10 +515,9 @@ impl Watched {
             }
         }
         loop {
-            // Saving is short and goes first. Another round would only wait for the same lock.
-            let is_saving = self.wanted.get(&None).is_some_and(|pending| pending.running);
-            let waiting = self.wanted.iter().filter(|_| !is_saving);
-            let next = waiting.filter_map(|(round, pending)| Some((pending.left(now)?, round.clone()))).min();
+            // Remote rounds can fetch while saving. The project lock serializes placement even under continuous edits.
+            let next =
+                self.wanted.iter().filter_map(|(round, pending)| Some((pending.left(now)?, round.clone()))).min();
             match next {
                 Some((Duration::ZERO, round)) => self.start(watch, round, now),
                 next => {

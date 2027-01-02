@@ -365,16 +365,28 @@ fn watch_pushes_directory_edits_to_both_remotes_after_git_status() {
          [cleanup.pack]\non = ['startup', '1d']\nhistory = { layer = 'mine', gc = true }\n",
     );
     p.folay(&["pull"]);
+    let initial = shared.git(&["rev-parse", "HEAD"]);
+    let tip = |remote: &Dir| fs::read_to_string(remote.path().join("refs/heads/main")).unwrap_or_default();
+    let sent = |previous: &str| {
+        remotes.iter().all(|remote| {
+            let current = tip(remote);
+            !current.trim().is_empty() && current.trim() != previous
+        })
+    };
+    p.write("notes/A", "startup\n");
     let _watcher = Watcher::start(&p, &[]);
     let home = w.folder("home", &[]);
     let log = || home.read("log");
-    assert!(wait_until(|| log().contains("Ran git gc")), "{}", log());
+    assert!(wait_until(|| log().contains("Ran git gc") && sent(&initial)), "{}", log());
+    let before = shared.git(&["rev-parse", "HEAD"]);
 
     p.write("notes/A", "original\nedited\n");
     p.folay(&["git", "status", "-sb"]);
     assert_eq!(shared.read("app/notes/A"), "original\nedited\n");
-    let sent = || remotes.iter().all(|remote| remote.git(&["show", "main:app/notes/A"]) == "original\nedited");
-    assert!(wait_until(sent), "{}", log());
+    assert!(wait_until(|| sent(&before)), "{}", log());
+    for remote in &remotes {
+        assert_eq!(remote.git(&["show", "main:app/notes/A"]), "original\nedited");
+    }
     assert_eq!(log().matches("Ran git gc").count(), 1);
 }
 
