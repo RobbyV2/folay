@@ -196,6 +196,7 @@ impl Project {
         if !folders.is_dir() {
             return Ok(None);
         }
+        let folders = files::strip_verbatim(&folders.canonicalize()?);
         for root in from.ancestors() {
             if root.join(".git").exists() {
                 break;
@@ -296,11 +297,11 @@ impl Project {
         let (root, git_dir) = (files::strip_verbatim(Path::new(next()?)), files::strip_verbatim(Path::new(next()?)));
         let common_dir = files::strip_verbatim(&fs::canonicalize(from.join(next()?))?);
         // Git can discover the private repository when invoked from a directory link.
-        if git_dir.parent().is_some_and(|dir| dir.ends_with("folders")) {
-            let absolute = files::strip_verbatim(&root.canonicalize()?);
-            if git_dir == Folder::data(&user_config_dir()?.join("folders"), &absolute) {
-                return Self::registered(&absolute);
-            }
+        if common_dir.parent().is_some_and(|dir| dir.ends_with("folders"))
+            && let Some(registered) = Self::registered(&files::strip_verbatim(&root.canonicalize()?))?
+            && registered.git_dir == common_dir
+        {
+            return Ok(Some(registered));
         }
         Ok(Some(Self::new(root, git_dir, common_dir, false)))
     }

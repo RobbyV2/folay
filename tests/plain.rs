@@ -67,6 +67,9 @@ fn a_remote_layer_can_sync_between_ordinary_folders() {
 #[test]
 fn inside_a_directory_link_finds_the_correct_registered_folder() {
     let w = World::new();
+    // A physical working directory can differ from the user's path (e.g. /var on macOS).
+    let settings = w.folder("settings", &[]);
+    std::os::unix::fs::symlink(settings.path(), w.path("home/config")).unwrap();
     let a = w.folder("target", &[]);
     let source = w.folder("source", &[("notes/n", "old")]);
     a.folay(&["init"]);
