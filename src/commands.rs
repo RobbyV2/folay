@@ -449,7 +449,7 @@ impl Session {
             if let Some(lower) = from.as_ref().filter(|l| *l != &name)
                 && let Ok(Some(lower_content)) = self.version(lower, path)
             {
-                let commit = self.layer(lower)?.source.history().map(History::head_commit).transpose()?.flatten();
+                let commit = self.layer(lower)?.source.history().map(History::override_head).transpose()?.flatten();
                 self.state
                     .override_bases
                     .entry(name.clone())

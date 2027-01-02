@@ -2,6 +2,7 @@ pub mod command;
 mod folder;
 mod history;
 mod inplace;
+mod maintenance;
 mod tree;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +28,7 @@ pub use history::{
 };
 use history::{AsideTarget, Origin};
 use inplace::Inplace;
+pub use maintenance::Maintenance;
 use tree::Tree;
 
 /// Edited paths of a layer.

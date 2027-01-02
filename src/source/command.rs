@@ -112,3 +112,15 @@ fn ensure_ok(name: &str, step: &str, output: &Output) -> Result<()> {
 pub fn meta_files(provider: &Provider, engine: &Engine, path: &str) -> Result<Vec<String>> {
     provider.files.iter().map(|template| engine.render(template, Some(path), None)).collect()
 }
+
+/// Supply the same command functions to layers and maintenance operations.
+pub fn with_providers(engine: Engine, root: &Path, providers: &std::collections::BTreeMap<String, Provider>) -> Engine {
+    let providers = providers.clone();
+    let stdout_names =
+        providers.iter().filter(|(_, p)| p.output == ProviderOutput::Stdout).map(|(name, _)| name.clone()).collect();
+    let root = root.to_owned();
+    engine.with_providers(stdout_names, move |provider_name, args, arguments| {
+        let provider = providers.get(provider_name).with_context(|| format!("unknown provider {provider_name:?}"))?;
+        run_function(&root, provider_name, provider, arguments, args)
+    })
+}

@@ -12,6 +12,7 @@ use crate::git::Git;
 use crate::path::RelPath;
 use crate::project::Project;
 use crate::session::file_id;
+use crate::source::Maintenance;
 use crate::{remove, sync};
 
 /// Sources of events common to every action. External tools can publish named events through the CLI.
@@ -74,6 +75,7 @@ struct Settings {
     remove: Option<RelPath>,
     idle: Option<String>,
     watch: Option<RelPath>,
+    history: Option<Maintenance>,
     run: Option<Vec<String>>,
     check: Option<Vec<String>>,
     present: Option<RelPath>,
@@ -83,6 +85,7 @@ struct Settings {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
     Remove(RelPath),
+    History(Maintenance),
     Run(Vec<String>),
 }
 
@@ -100,7 +103,7 @@ pub struct Job {
 impl TryFrom<Settings> for Job {
     type Error = anyhow::Error;
     fn try_from(settings: Settings) -> Result<Self> {
-        let Settings { on, remove, idle, watch, run, check, present, absent } = settings;
+        let Settings { on, remove, idle, watch, history, run, check, present, absent } = settings;
         let idle = match (idle, watch) {
             (Some(wait), path) => Some((
                 path.or_else(|| remove.clone()).context("idle needs a watch or remove path")?,
@@ -113,10 +116,14 @@ impl TryFrom<Settings> for Job {
         for args in check.iter().chain(&run) {
             ensure!(args.first().is_some_and(|arg| !arg.is_empty()), "a command needs a program name");
         }
-        let action = match (remove, run) {
-            (Some(path), None) => Action::Remove(path),
-            (None, Some(command)) => Action::Run(command),
-            _ => bail!("a cleanup job needs exactly one of remove or run"),
+        let action = match (remove, history, run) {
+            (Some(path), None, None) => Action::Remove(path),
+            (None, Some(policy), None) => {
+                policy.validate()?;
+                Action::History(policy)
+            }
+            (None, None, Some(command)) => Action::Run(command),
+            _ => bail!("a cleanup job needs exactly one of remove, history or run"),
         };
         Ok(Self { on, action, idle, check, present, absent })
     }
@@ -132,6 +139,7 @@ impl Job {
         let when = if events.is_empty() { "manual" } else { &events };
         let action = match &self.action {
             Action::Remove(path) => format!("remove {path}"),
+            Action::History(policy) => policy.to_string(),
             Action::Run(_) => "run command".to_owned(),
         };
         println!("  clean {name} on {when} ({action})");
@@ -226,6 +234,7 @@ impl Job {
                 let idle = self.idle().and_then(|(target, wait)| (target == path).then_some(wait));
                 remove::remove(git, project, loaded, path, idle, dry)
             }
+            Action::History(policy) => policy.apply(git, project, loaded, dry, recheck),
         }
     }
 }

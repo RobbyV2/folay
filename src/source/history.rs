@@ -1,3 +1,5 @@
+mod compress;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, TryLockError};
@@ -827,14 +829,25 @@ impl History {
             .collect())
     }
 
-    /// Finds the latest `Folay-Base: <path> <lower> <ref>` trailer across commits, cached per layer.
+    fn base_trailers(body: &str) -> impl Iterator<Item = (RelPath, LayerName, &str, bool)> {
+        body.lines().filter_map(|line| {
+            let mut fields = line.strip_prefix("Folay-Base: ")?.trim_end().rsplitn(3, ' ');
+            let reference = fields.next()?;
+            let layer = LayerName::parse(fields.next()?).ok()?;
+            let name = fields.next()?;
+            let full = name.strip_prefix('/');
+            Some((RelPath::parse(full.unwrap_or(name)).ok()?, layer, reference, full.is_some()))
+        })
+    }
+
+    /// A snapshot covers every layer in the repository. Its trailers use repository-relative paths with a leading slash.
     pub fn override_base_trailer(&self, path: &RelPath, lower: &LayerName) -> Result<Option<String>> {
         let map = if let Some(cached) = self.trailers.get() {
             cached
         } else {
             let mut parsed = BTreeMap::new();
-            if self.is_born()?
-                && let Some(body) = self.ask(&[
+            if self.is_born()? {
+                let log = self.run(&[
                     "log",
                     "--no-show-signature",
                     "--grep",
@@ -843,30 +856,11 @@ impl History {
                     "--format=%B",
                     "--",
                     &self.scope(),
-                ])?
-            {
-                for line in body.lines() {
-                    if let Some(rest) = line.strip_prefix("Folay-Base: ") {
-                        let rest = rest.trim_end();
-                        let split = match rest.split_once(" hash:") {
-                            Some((before, hash_val)) => {
-                                before.rsplit_once(' ').map(|(p, l)| (p, l, format!("hash:{hash_val}")))
-                            }
-                            None => {
-                                let mut parts = rest.rsplitn(3, ' ');
-                                match (parts.next(), parts.next(), parts.next()) {
-                                    (Some(reference), Some(lower_str), Some(path_str)) => {
-                                        Some((path_str, lower_str, reference.to_owned()))
-                                    }
-                                    _ => None,
-                                }
-                            }
-                        };
-                        if let Some((path_str, lower_str, reference)) = split
-                            && let (Ok(p), Ok(l)) = (RelPath::parse(path_str), LayerName::parse(lower_str))
-                        {
-                            parsed.entry((p, l)).or_insert(reference);
-                        }
+                ])?;
+                for (path, layer, reference, full) in Self::base_trailers(&String::from_utf8_lossy(&log)) {
+                    let path = if full { self.within(&path) } else { Some(path) };
+                    if let Some(path) = path {
+                        parsed.entry((path, layer)).or_insert_with(|| reference.to_owned());
                     }
                 }
             }
@@ -1639,7 +1633,14 @@ impl History {
             };
         }
         if self.is_born()? {
-            self.paths(&["diff", "--name-only", "--no-renames", "-z", &format!("HEAD...{commit}")])
+            let changes = self.paths(&["diff", "--name-only", "--no-renames", "-z", &format!("HEAD...{commit}")]);
+            if changes.is_err()
+                && let Some(head) = self.head_commit()?
+                && self.follows_rewrite(&head, commit)?
+            {
+                return self.paths(&["diff", "--name-only", "--no-renames", "-z", &head, commit]);
+            }
+            changes
         } else {
             self.paths(&["ls-tree", "-r", "--name-only", "-z", commit])
         }
@@ -2021,7 +2022,7 @@ impl History {
         let Some(start) = self.start()? else {
             return Ok(Way::Ahead(Step { from: None, to: place(commit)? }, Vec::new()));
         };
-        if self.is_ancestor(&start, commit)? {
+        if self.is_ancestor(&start, commit)? || is_own && self.follows_rewrite(&start, commit)? {
             return Ok(Way::Ahead(Step { from: Some(start), to: commit.to_owned() }, Vec::new()));
         }
         // With one remote of its own, a layer has nothing that remotes disagree about.
@@ -2152,10 +2153,16 @@ impl History {
         Ok(Some((to, held.collect())))
     }
 
+    fn follows_rewrite(&self, start: &str, commit: &str) -> Result<bool> {
+        Ok(self.ask(&["merge-base", start, commit])?.is_none() && self.compressed_base(start, commit)?.is_some())
+    }
+
     /// Whether the history of a remote is one of its own, which only a person can want to be joined with the others.
     pub fn is_stranger(&self, commit: &str) -> Result<bool> {
         Ok(match self.start()? {
-            Some(start) => self.ask(&["merge-base", &start, commit])?.is_none(),
+            Some(start) => {
+                self.ask(&["merge-base", &start, commit])?.is_none() && self.compressed_base(&start, commit)?.is_none()
+            }
             None => false,
         })
     }

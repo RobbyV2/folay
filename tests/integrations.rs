@@ -476,3 +476,57 @@ fn the_last_complete_fetch_belongs_to_its_remote() {
     p.folay(&["sync"]);
     assert_eq!(w.folder("two.git", &[]).git(&["ls-tree", "main", "draft"]), "");
 }
+
+#[test]
+fn compressed_layers_keep_the_right_override_base_for_a_fresh_clone() {
+    let w = World::new();
+    let lower = w.remote("corp", &[("old", "irrelevant")]);
+    let corp = w.checkout(&lower, "corp-work");
+    corp.write("my notes", "one\ntwo\nthree\nfour\nfive\n");
+    corp.publish("base");
+    let base = corp.git(&["rev-parse", "HEAD"]);
+    corp.write("my notes", "company\ntwo\nthree\nfour\nfive\n");
+    corp.publish("new first line");
+    let new = corp.git(&["rev-parse", "HEAD"]);
+
+    let upper = w.remote("mine", &[]);
+    let mine = w.checkout(&upper, "mine-work");
+    mine.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    mine.write("app/my notes", "one\ntwo\nthree\nfour\nmine\n");
+    mine.publish(&format!("Override\n\nFolay-Base: my notes corp {base}"));
+    mine.write("other/my notes", "another override\n");
+    mine.publish(&format!("Same name in another project\n\nFolay-Base: my notes corp {new}"));
+    mine.write("unrelated", "latest");
+    mine.publish("later");
+    for (dir, keep) in [(&corp, 1), (&mine, 0)] {
+        dir.local(&format!(
+            "[cleanup.trim]\nhistory = {{ project = true, branch = 'main', keep = {keep}, push = ['origin'] }}"
+        ));
+        dir.folay(&["clean", "trim"]);
+    }
+    let carried = mine.git(&["log", "-1", "--format=%B"]);
+    assert!(carried.contains(&format!("Folay-Base: /app/my notes corp {base}")), "{carried}");
+    assert!(carried.contains(&format!("Folay-Base: /other/my notes corp {new}")), "{carried}");
+    let config = format!(
+        "stack = ['corp', 'mine']\n[layer.corp]\nfrom = '{lower}'\nplace = 'copy'\n\
+         [layer.mine]\nfrom = '{upper}'\ndir = 'app'\nplace = 'copy'\n"
+    );
+    let fresh = w.project("fresh");
+    fresh.local(&config);
+    fresh.folay(&["pull"]);
+    assert_eq!(fresh.read("my notes"), "company\ntwo\nthree\nfour\nmine\n");
+    assert_eq!(fresh.status().of("my notes", "marks"), json!(["edited"]));
+
+    corp.folay(&["-c", "cleanup.trim.history.keep=0", "clean", "trim"]);
+    let missing = w.project("missing");
+    missing.local(&config);
+    let error = missing.folay_fails(&["pull"]);
+    assert!(error.contains("override base") && error.contains("unavailable"), "{error}");
+    assert_eq!(missing.read("my notes"), "one\ntwo\nthree\nfour\nmine\n");
+    assert_eq!(missing.status().of("my notes", "marks"), json!(["clash"]));
+    missing.write("my notes", "reviewed by hand\n");
+    missing.folay(&["push"]);
+    assert_eq!(missing.read("my notes"), "reviewed by hand\n");
+    missing.folay(&["pull"]);
+    assert_eq!(missing.read("my notes"), "reviewed by hand\n");
+}

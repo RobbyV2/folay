@@ -415,7 +415,7 @@ impl Session {
             if let Some(lower) = beneath
                 && let Some(lower_content) = beneath_content
             {
-                let commit = self.layer(&lower)?.source.history().map(History::head_commit).transpose()?.flatten();
+                let commit = self.layer(&lower)?.source.history().map(History::override_head).transpose()?.flatten();
                 let had_clash = self.state.override_clashes.remove(path).is_some();
                 let entry = self.state.override_bases.entry(edits.clone()).or_default();
                 if had_clash || !entry.contains_key(path) {
@@ -1056,7 +1056,7 @@ impl Session {
             let now_commit = if let Some(cached) = head_commits.get(&lower) {
                 cached.clone()
             } else {
-                let commit = self.layer(&lower)?.source.history().and_then(|h| h.head_commit().ok().flatten());
+                let commit = self.layer(&lower)?.source.history().and_then(|h| h.override_head().ok().flatten());
                 head_commits.insert(lower.clone(), commit.clone());
                 commit
             };
@@ -1074,14 +1074,18 @@ impl Session {
         let mut trees: BTreeMap<(LayerName, String), BTreeMap<RelPath, Content>> = BTreeMap::new();
         for ((lower, commit), paths) in batches {
             if let Some(history) = self.layer(&lower)?.source.history()
-                && let Ok(map) = history.read_tree_at(&commit, &paths)
+                && let Ok(map) = history.override_versions(&commit, &paths)
             {
                 trees.insert((lower, commit), map);
             }
         }
         let mut changed = false;
         for (path, top, lower, base_commit, now_commit) in pending {
-            let Some(base_content) = trees.get(&(lower.clone(), base_commit)).and_then(|m| m.get(&path)) else {
+            let Some(base_content) = trees.get(&(lower.clone(), base_commit.clone())).and_then(|m| m.get(&path)) else {
+                if let Some(ours) = self.version(&top, &path)? {
+                    self.state.override_clashes.insert(path.clone(), ours.hash());
+                    self.problems.insert(path.to_string(), format!("override base {base_commit:.12} in {lower} is unavailable. Compare the layers, edit the override and push"));
+                }
                 continue;
             };
             let Some(now_content) = trees.get(&(lower.clone(), now_commit.clone())).and_then(|m| m.get(&path)) else {
@@ -1187,7 +1191,7 @@ impl Session {
         let mut trees: BTreeMap<(LayerName, String), BTreeMap<RelPath, Content>> = BTreeMap::new();
         for ((lower, commit), paths) in batches {
             if let Some(lower_history) = self.layer(&lower)?.source.history()
-                && let Ok(map) = lower_history.read_tree_at(&commit, &paths)
+                && let Ok(map) = lower_history.override_versions(&commit, &paths)
             {
                 trees.insert((lower, commit), map);
             }

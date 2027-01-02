@@ -641,18 +641,7 @@ impl Session {
         if !allow_providers {
             return Ok(engine);
         }
-        let providers = self.config.config.provider.clone();
-        let stdout_names = providers
-            .iter()
-            .filter(|(_, p)| p.output == ProviderOutput::Stdout)
-            .map(|(name, _)| name.clone())
-            .collect();
-        let root = self.project.root.clone();
-        Ok(engine.with_providers(stdout_names, move |provider_name, args, arguments| {
-            let provider =
-                providers.get(provider_name).with_context(|| format!("unknown provider {provider_name:?}"))?;
-            command::run_function(&root, provider_name, provider, arguments, args)
-        }))
+        Ok(command::with_providers(engine, &self.project.root, &self.config.config.provider))
     }
 
     /// Tells every source which of its paths the project has from it.

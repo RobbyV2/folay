@@ -69,7 +69,17 @@ pub enum Command {
   [cleanup.rotate]
   run = ["my-tool", "rotate"]
   check = ["my-tool", "ready"]
-  on = ["event:finished", "1d"]"#)]
+  on = ["event:finished", "1d"]
+
+  [cleanup.compact]
+  history = {layer="mine", branch="main", older="30d", push=["origin","backup"], gc=true}
+  on = ["1d"]
+
+History affects the whole branch, including other directories. For the project's own
+repository use project=true instead of layer. Keep the newest N commits with keep=N,
+or reset to one snapshot with keep=0. Combine older and keep to retain both minima.
+List every participating remote in push. Rewrites require matching tips and use explicit
+force-with-lease. For local Git maintenance alone use history={layer="mine", gc=true}."#)]
     Clean {
         /// Jobs to run (no names lists them)
         names: Vec<String>,
