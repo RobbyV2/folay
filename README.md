@@ -57,3 +57,48 @@ folay push overlays
 A remote that was down gets what it missed. If two of them have new commits, folay merges them, and `folay status` names what clashes. Each can have its own branch and triggers, be for reading or writing only, or be a fallback. See `folay config --help`.
 
 Run `folay --help` to see all commands, and run `folay config --origin` to show every setting and where it comes from.
+
+## Ordinary folders
+
+Run `folay init` in an ordinary folder before adding layers. Folay keeps its private index and records in the user configuration directory. The folder stays outside Git. Register each folder by its own path with `folay service install .`. Choose a narrow source directory and add only the files you mean to share.
+
+## Cleanup
+
+A job pairs an action with events and optional conditions. Save it locally, then preview it.
+
+```sh
+folay config --to local cleanup.scratch '{remove="scratch", idle="7d", on=["idle"]}'
+folay clean
+folay --dry-run clean scratch
+folay --dry-run watch .
+```
+
+The watcher uses the newest modification time in the tree, including directories. Reading a file doesn't reset the clock. Removal is permanent and limited to unmanaged paths inside the project. Folay refuses tracked paths, known overlay files, nested repositories and targets reached through symlinks. New arrivals can interrupt a removal partway through.
+
+Use `folay clean NAME` for a manual run or `folay clean --on event:finished` from any scheduler, webhook receiver or build tool. To extend cleanup, set `run` to an argument list. A `check` command can decide whether the action runs. Both run in the project with your permissions. Review settings before accepting them, especially with automatic acceptance enabled.
+
+```toml
+[cleanup.recycle]
+on = ["present:finished", "signal:usr1", "event:finished"]
+absent = "busy"
+check = ["my-tool", "ready"]
+run = ["my-tool", "recycle"]
+```
+
+Run `folay clean --help` for timers, path changes, Git events and Unix signals. A running watcher sleeps between events and deadlines. It periodically checks for missed changes and polls Git remotes for news.
+
+## Git history
+
+This example keeps the last 30 days and at least 20 recent commits on a layer's checked-out branch, then runs local Git garbage collection. Use a dedicated branch or repository for files that need a different retention policy. A layer's `dir` limits placement. A Git rewrite affects **every directory on the branch**.
+
+```toml
+[cleanup.compact]
+on = ["1d"]
+history = { layer = "mine", branch = "main", older = "30d", keep = 20, push = ["origin", "backup"], gc = true }
+```
+
+Preview with `folay --dry-run clean compact`. Sync all writers and upgrade them before the first rewrite. Folay collapses the old commits into one snapshot and preserves the current tree. Commit IDs change. `keep = 0` alone resets history to one snapshot. Use `history = { layer = "mine", gc = true }` for GC alone. Use `project = true` in place of `layer` only to target the project's own Git repository.
+
+List all participating remotes in `push`. Folay checks matching tips and uses an explicit force-with-lease for each destination. Separate servers cannot update atomically. If one refuses, resolve the issue and rerun the same job. A peer can adopt a rewrite when its old tip and tree are still represented. Otherwise preserve local edits and reconcile manually or restore a fresh checkout. Other branches, tags, worktrees, reflogs and server retention can keep old objects alive.
+
+Git uses your normal credential helpers and SSH agent. For a different helper chain, use a local setting such as `folay config --to local 'layer.mine.git."credential.helper"' '["", "manager", "custom"]'`. The empty string clears inherited helpers. Git also supports URL-specific keys such as `"credential.https://example.org.helper"`. Use `layer.mine.env.SSH_AUTH_SOCK` for a different agent. Keep tokens out of URLs, config and command arguments.
