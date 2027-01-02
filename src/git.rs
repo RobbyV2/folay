@@ -185,8 +185,6 @@ impl Git {
             return Ok(Output { stderr: without_progress(&output.stderr), ..output });
         }
         let mut command = self.connected(repo);
-        // Credential helpers can open their own prompt even without a terminal.
-        command.args(["-c", "credential.interactive=false"]);
         // Git is silent about a pack while it takes it apart.
         if only_asks {
             command.args(["-c", "fetch.unpackLimit=1"]);
@@ -196,7 +194,7 @@ impl Git {
         // At a terminal ssh would ask there, and be stopped for it.
         command.envs([("SSH_ASKPASS_REQUIRE", "force"), ("SSH_ASKPASS", "false")]);
         command.envs(self.quiet_ssh(repo)?.map(|ssh| ("GIT_SSH_COMMAND", ssh)));
-        command.envs([("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", "")]);
+        command.envs([("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", ""), ("GCM_INTERACTIVE", "never")]);
         // The programs git starts for a connection have to end with it.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
