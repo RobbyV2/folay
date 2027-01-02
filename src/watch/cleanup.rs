@@ -29,6 +29,8 @@ struct Alarm {
     timer: Option<Timer>,
     /// Presence fires once on entry, even if the file is then written many times.
     matched: bool,
+    /// A completed idle period stays consumed until the next edit.
+    last_idle: Option<SystemTime>,
 }
 
 struct Task {
@@ -57,16 +59,34 @@ impl Alarm {
         let wait = match event {
             Event::Startup => Some(Duration::ZERO),
             Event::Interval(wait) => Some(*wait),
-            Event::Idle if let Some((path, idle)) = job.idle() => remove::modified(root, path)?.map(|modified| {
-                now.duration_since(modified)
-                    .map_or_else(|later| idle.saturating_add(later.duration()), |age| idle.saturating_sub(age))
-            }),
             _ => None,
         };
-        let mut alarm =
-            Self { event: event.clone(), timer: wait.map(|wait| Timer { since: now, wait }), matched: false };
-        alarm.check(root, now, Duration::ZERO)?;
+        let mut alarm = Self {
+            event: event.clone(),
+            timer: wait.map(|wait| Timer { since: now, wait }),
+            matched: false,
+            last_idle: None,
+        };
+        alarm.rescan(job, root, now)?;
         Ok(alarm)
+    }
+
+    fn rescan(&mut self, job: &Job, root: &Path, now: SystemTime) -> Result<()> {
+        if self.event == Event::Idle
+            && let Some((path, idle)) = job.idle()
+        {
+            self.timer = remove::modified(root, path)?
+                .filter(|stamp| self.last_idle.is_none_or(|last| *stamp > last))
+                .map(|modified| {
+                    let wait = now
+                        .duration_since(modified)
+                        .map_or_else(|later| idle.saturating_add(later.duration()), |age| idle.saturating_sub(age));
+                    Timer { since: now, wait }
+                });
+        } else {
+            self.check(root, now, Duration::ZERO)?;
+        }
+        Ok(())
     }
 }
 
@@ -99,16 +119,15 @@ impl Schedule {
 
     /// Recover filesystem conditions without replaying startup or moving interval deadlines.
     pub(super) fn rescan(&mut self, root: &Path, now: SystemTime) -> Result<()> {
-        for task in self.tasks.values_mut() {
+        let mut errors = Vec::new();
+        for (name, task) in &mut self.tasks {
             for alarm in &mut task.alarms {
-                if alarm.event == Event::Idle {
-                    *alarm = Alarm::new(&task.job, &alarm.event, root, now)?;
-                } else {
-                    alarm.check(root, now, Duration::ZERO)?;
+                if let Err(error) = alarm.rescan(&task.job, root, now) {
+                    errors.push(format!("{name}: {error:#}"));
                 }
             }
         }
-        Ok(())
+        if errors.is_empty() { Ok(()) } else { Err(anyhow!(errors.join("\n"))) }
     }
 
     pub(super) fn see(&mut self, root: &Path, name: &RelPath, now: SystemTime, wait: Duration) -> Result<()> {
@@ -151,6 +170,9 @@ impl Schedule {
         let mut fired = None;
         for alarm in &mut task.alarms {
             if alarm.timer.take_if(|timer| timer.is_over(now)).is_some() {
+                if alarm.event == Event::Idle {
+                    alarm.last_idle = Some(now);
+                }
                 fired.get_or_insert_with(|| (name.clone(), alarm.event.clone()));
             }
         }
@@ -201,6 +223,26 @@ impl Watched {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_command_fires_once_per_edit_across_rescans() {
+        let root = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(root.path().join("input")).unwrap();
+        let jobs =
+            serde_json::from_str(r#"{"work":{"on":["idle"],"watch":"input","idle":"1h","run":["command"]}}"#).unwrap();
+        let now = SystemTime::now();
+        file.set_modified(now - Duration::from_hours(2)).unwrap();
+        let mut schedule = Schedule::default();
+        schedule.load(&jobs, root.path(), now).unwrap();
+        assert!(schedule.next(now).1.is_some());
+        schedule.running = None;
+        let later = now + Duration::from_hours(3);
+        schedule.rescan(root.path(), later).unwrap();
+        assert_eq!(schedule.next(later), (None, None));
+        file.set_modified(now + Duration::from_hours(1)).unwrap();
+        schedule.rescan(root.path(), later).unwrap();
+        assert!(schedule.next(later).1.is_some());
+    }
 
     #[test]
     fn a_rescan_recovers_a_missed_file_without_restarting_the_daily_job() {

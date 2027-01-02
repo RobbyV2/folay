@@ -291,7 +291,7 @@ impl Watch<'_> {
                 return watched.is_running();
             }
             // Keep the project's timers and running rounds when replacing a listener.
-            if watched.is_lost
+            if (watched.is_lost || watched.retry_listener.is_some_and(|timer| timer.is_over(SystemTime::now())))
                 && let Err(error) = watched.rescan(self)
             {
                 complain(said, root, &error);
@@ -352,6 +352,8 @@ struct Watched {
     notice: SystemTime,
     lock: File,
     watcher: Box<dyn Watcher>,
+    /// A recursive registration can report an unreadable subtree while watching the rest.
+    retry_listener: Option<Timer>,
     /// Folders outside the project's own that matter, and whether they can be watched.
     outside: BTreeMap<PathBuf, Outside>,
     /// The folders of layers that have `change`.
@@ -404,6 +406,7 @@ impl Watched {
             lock,
             project,
             watcher,
+            retry_listener: None,
             outside: BTreeMap::new(),
             sources: BTreeSet::new(),
             looking: false,
@@ -424,10 +427,12 @@ impl Watched {
 
     fn rescan(&mut self, watch: &Watch) -> Result<()> {
         self.watcher = watch.listen(&self.project.root)?;
+        self.retry_listener = None;
         self.outside.clear();
         self.records = None;
         self.is_lost = false;
         let now = SystemTime::now();
+        self.check_notice(now);
         self.want(None, now, Duration::ZERO);
         self.fire(Trigger::Change, now, Duration::ZERO);
         self.cleanup.rescan(&self.project.root, now)
@@ -439,6 +444,7 @@ impl Watched {
 
     fn intact(&self) -> bool {
         !self.is_lost
+            && self.retry_listener.is_none()
             && !self.looking
             && self.said.is_empty()
             && ids(&self.project).is_ok_and(|ids| ids == self.ids)
@@ -615,25 +621,29 @@ impl Watched {
         }
     }
 
+    fn check_notice(&mut self, now: SystemTime) {
+        // The detached commit hook writes the timestamp. Permission changes also raise events on Windows.
+        if let Ok(stamp) = self.lock.metadata().and_then(|meta| meta.modified())
+            && stamp != self.notice
+        {
+            self.notice = stamp;
+            self.fire(Trigger::Git(GitEvent::Commit), now, Duration::ZERO);
+        }
+    }
+
     fn see(&mut self, watch: &Watch, event: notify::Result<Event>, now: SystemTime) {
         self.wake.wait = Duration::ZERO;
         let event = match event {
             Ok(event) => event,
             Err(error) => {
-                self.is_lost = true;
+                self.retry_listener.get_or_insert(Timer { since: now, wait: LOOK });
                 return self.complain(&error.into());
             }
         };
         self.is_lost |= event.need_rescan();
         for path in &event.paths {
             if *path == self.project.watched() {
-                // Windows also reports permission changes here. Only a detached commit hook writes the timestamp.
-                if let Ok(stamp) = self.lock.metadata().and_then(|meta| meta.modified())
-                    && stamp != self.notice
-                {
-                    self.notice = stamp;
-                    self.fire(Trigger::Git(GitEvent::Commit), now, Duration::ZERO);
-                }
+                self.check_notice(now);
                 continue;
             }
             // A folder that comes back is another one and has to be watched anew.
@@ -1128,10 +1138,16 @@ mod tests {
         let watched = projects.get_mut(&root).unwrap();
         let change = (Trigger::Change, None);
         watched.clocks.insert(change.clone(), None);
+        let commit = (Trigger::Git(GitEvent::Commit), None);
+        watched.clocks.insert(commit.clone(), None);
         watched.wanted.get_mut(&None).unwrap().running = true;
         watched.cleanup.running = Some("daily".to_owned());
+        let error = notify::Error::io(std::io::ErrorKind::PermissionDenied.into()).add_path(root.join("private"));
+        watched.see(&watch, Err(error), SystemTime::now());
+        assert!(!watched.is_lost && watched.retry_listener.is_some());
         // Stands for a folder that nobody heard of.
         watched.watcher.unwatch(&root).unwrap();
+        watched.lock.set_modified(SystemTime::now() - Duration::from_mins(1)).unwrap();
         watched.see(&watch, Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)), SystemTime::now());
         watch.follow(&found, &mut projects, &mut said);
         let watched = &projects[&root];
@@ -1139,6 +1155,8 @@ mod tests {
         assert_eq!(watched.cleanup.running.as_deref(), Some("daily"));
         assert!(watched.wanted[&None].running && watched.wanted[&None].quiet.is_some());
         assert!(watched.wanted.contains_key(&Some(change)));
+        assert!(watched.wanted.contains_key(&Some(commit)));
+        assert!(watched.retry_listener.is_none());
         while receiver.try_recv().is_ok() {}
         fs::write(root.join("A"), "").unwrap();
         assert!(receiver.recv_timeout(Duration::from_secs(20)).is_ok());
