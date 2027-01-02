@@ -432,7 +432,6 @@ impl Watched {
         self.records = None;
         self.is_lost = false;
         let now = SystemTime::now();
-        self.check_notice(now);
         self.want(None, now, Duration::ZERO);
         self.fire(Trigger::Change, now, Duration::ZERO);
         self.cleanup.rescan(&self.project.root, now)
@@ -726,6 +725,8 @@ impl Watched {
         if let Err(error) = self.read_settings(watch, now) {
             self.complain(&error);
         }
+        // A linked worktree's hook can run before we finish watching its external Git directory.
+        self.check_notice(now);
         let before = std::mem::replace(&mut self.head, Head::read(&watch.git, &self.project));
         // A commit can be on a branch that was left since.
         let tip = match before.branch.as_deref() {
@@ -1138,8 +1139,6 @@ mod tests {
         let watched = projects.get_mut(&root).unwrap();
         let change = (Trigger::Change, None);
         watched.clocks.insert(change.clone(), None);
-        let commit = (Trigger::Git(GitEvent::Commit), None);
-        watched.clocks.insert(commit.clone(), None);
         watched.wanted.get_mut(&None).unwrap().running = true;
         watched.cleanup.running = Some("daily".to_owned());
         let error = notify::Error::io(std::io::ErrorKind::PermissionDenied.into()).add_path(root.join("private"));
@@ -1147,7 +1146,6 @@ mod tests {
         assert!(!watched.is_lost && watched.retry_listener.is_some());
         // Stands for a folder that nobody heard of.
         watched.watcher.unwatch(&root).unwrap();
-        watched.lock.set_modified(SystemTime::now() - Duration::from_mins(1)).unwrap();
         watched.see(&watch, Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)), SystemTime::now());
         watch.follow(&found, &mut projects, &mut said);
         let watched = &projects[&root];
@@ -1155,11 +1153,35 @@ mod tests {
         assert_eq!(watched.cleanup.running.as_deref(), Some("daily"));
         assert!(watched.wanted[&None].running && watched.wanted[&None].quiet.is_some());
         assert!(watched.wanted.contains_key(&Some(change)));
-        assert!(watched.wanted.contains_key(&Some(commit)));
         assert!(watched.retry_listener.is_none());
         while receiver.try_recv().is_ok() {}
         fs::write(root.join("A"), "").unwrap();
         assert!(receiver.recv_timeout(Duration::from_secs(20)).is_ok());
+    }
+
+    #[test]
+    fn a_commit_between_watching_the_project_and_its_git_directory_is_seen_once() {
+        let (folder, cli) = (tempfile::tempdir().unwrap(), Cli::parse_from(["folay", "watch"]));
+        let watch = watch(&cli, mpsc::channel().0);
+        let root = folder.path().join("app");
+        fs::create_dir(&root).unwrap();
+        watch.git.run(&Repo::at(&root), &["init", "-q", "--separate-git-dir=../data"]).unwrap();
+        let project = Project::find(&watch.git, &root).unwrap();
+        let mut watched = Watched::new(&watch, project).unwrap();
+        fs::write(
+            watched.project.shared.join("config.toml"),
+            "stack=['mine']\n[layer.mine]\nfrom='../mine'\npush=['commit']\n",
+        )
+        .unwrap();
+        watched.rescan(&watch).unwrap();
+        let now = SystemTime::now();
+        watched.lock.set_modified(now - Duration::from_mins(1)).unwrap();
+        watched.refresh(&watch, now);
+        assert!(watched.outside[&watched.project.git_dir].is_watched);
+        let key = Some((Trigger::Git(GitEvent::Commit), None));
+        assert!(watched.wanted.remove(&key).is_some());
+        watched.refresh(&watch, now);
+        assert!(!watched.wanted.contains_key(&key));
     }
 
     #[test]
