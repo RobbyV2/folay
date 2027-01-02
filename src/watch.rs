@@ -328,7 +328,8 @@ struct Watched {
     /// Let running rounds finish before dropping a project or watching it anew.
     is_lost: bool,
     /// Whoever finds it taken can rely on being seen.
-    _lock: File,
+    notice: SystemTime,
+    lock: File,
     watcher: Box<dyn Watcher>,
     /// Folders outside the project's own that matter, and whether they can be watched.
     outside: BTreeMap<PathBuf, Outside>,
@@ -381,7 +382,8 @@ impl Watched {
             wake: Timer { since: SystemTime::now(), wait: Duration::ZERO },
             ids: ids(&project)?,
             is_lost: false,
-            _lock: lock,
+            notice: lock.metadata()?.modified()?,
+            lock,
             project,
             watcher,
             outside: BTreeMap::new(),
@@ -595,8 +597,14 @@ impl Watched {
         };
         self.is_lost |= event.need_rescan();
         for path in &event.paths {
-            if *path == self.project.watched() && matches!(event.kind, EventKind::Modify(_)) {
-                self.fire(Trigger::Git(GitEvent::Commit), now, Duration::ZERO);
+            if *path == self.project.watched() {
+                // Windows also reports permission changes here. Only a detached commit hook writes the timestamp.
+                if let Ok(stamp) = self.lock.metadata().and_then(|meta| meta.modified())
+                    && stamp != self.notice
+                {
+                    self.notice = stamp;
+                    self.fire(Trigger::Git(GitEvent::Commit), now, Duration::ZERO);
+                }
                 continue;
             }
             // A folder that comes back is another one and has to be watched anew.
@@ -1108,6 +1116,26 @@ mod tests {
             assert!(attempt.join().unwrap());
         });
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn changing_permissions_on_the_watch_lock_does_not_signal_a_commit() {
+        let (folder, cli) = (tempfile::tempdir().unwrap(), Cli::parse_from(["folay", "watch"]));
+        let watch = watch(&cli, mpsc::channel().0);
+        let project = project(&watch.git, folder.path());
+        let mut watched = Watched::new(&watch, project).unwrap();
+        let event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(watched.project.watched());
+        let key = (Trigger::Git(GitEvent::Commit), None);
+        watched.clocks.insert(key.clone(), None);
+        let key = Some(key);
+        let now = SystemTime::now();
+        watched.see(&watch, Ok(event.clone()), now);
+        assert!(!watched.wanted.contains_key(&key));
+        watched.lock.set_modified(now - Duration::from_mins(1)).unwrap();
+        watched.see(&watch, Ok(event.clone()), now);
+        assert!(watched.wanted.remove(&key).is_some());
+        watched.see(&watch, Ok(event), now);
+        assert!(!watched.wanted.contains_key(&key));
     }
 
     #[test]

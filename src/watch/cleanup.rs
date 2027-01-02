@@ -124,25 +124,24 @@ impl Schedule {
         if self.running.is_some() {
             return (None, None);
         }
-        let mut left = None;
-        for (name, task) in &mut self.tasks {
-            let mut fired = None;
-            for alarm in &mut task.alarms {
-                let Some(timer) = alarm.timer else { continue };
-                let wait = timer.left(now);
-                if wait.is_zero() {
-                    fired.get_or_insert_with(|| alarm.event.clone());
-                    alarm.timer = None;
-                } else {
-                    left = Some(left.unwrap_or(wait).min(wait));
-                }
-            }
-            if let Some(event) = fired {
-                self.running = Some(name.clone());
-                return (None, Some((name.clone(), event)));
+        // A busy source that fires during its own job must not starve the other jobs.
+        let armed = self.tasks.iter_mut().filter_map(|(name, task)| {
+            let next =
+                task.alarms.iter().filter_map(|alarm| alarm.timer).map(|timer| (timer.left(now), timer.since)).min()?;
+            Some((next, name, task))
+        });
+        let Some(((wait, _), name, task)) = armed.min_by_key(|(key, ..)| *key) else { return (None, None) };
+        if !wait.is_zero() {
+            return (Some(wait), None);
+        }
+        let mut fired = None;
+        for alarm in &mut task.alarms {
+            if alarm.timer.take_if(|timer| timer.is_over(now)).is_some() {
+                fired.get_or_insert_with(|| (name.clone(), alarm.event.clone()));
             }
         }
-        (left, None)
+        self.running = Some(name.clone());
+        (None, fired)
     }
 }
 
