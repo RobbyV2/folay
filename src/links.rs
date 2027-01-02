@@ -15,6 +15,16 @@ pub(crate) fn relative(path: &Path) -> Result<RelPath> {
     RelPath::parse(&parts.join("/"))
 }
 
+/// Resolve existing ancestors even when the layer's subdirectory has never been created.
+fn location(path: &Path) -> PathBuf {
+    let path = files::plain(path);
+    let resolved = path.ancestors().find_map(|prefix| {
+        let base = files::strip_verbatim(&prefix.canonicalize().ok()?);
+        Some(base.join(path.strip_prefix(prefix).ok()?))
+    });
+    PathBuf::from(resolved.unwrap_or(path).as_os_str().to_ascii_lowercase())
+}
+
 /// Resolve the parent without following directory links. Use the same boundary when withdrawing an old link.
 fn destination(root: &Path, key: &Path) -> Result<(Files, RelPath)> {
     let (base, path) = if key.is_absolute() {
@@ -38,6 +48,18 @@ fn destination(root: &Path, key: &Path) -> Result<(Files, RelPath)> {
 }
 
 impl Session {
+    pub fn is_alias(&self, path: &RelPath) -> bool {
+        self.plan.aliases.contains(path)
+            || self.plan.aliases.iter().any(|other| {
+                other.as_str().eq_ignore_ascii_case(path.as_str())
+                    && self
+                        .state
+                        .links
+                        .get(other.as_path())
+                        .is_some_and(|text| fs::read_link(path.join_to(&self.project.root)).as_ref().ok() == Some(text))
+            })
+    }
+
     fn link_text(&self, key: &Path, source: &RelPath) -> Result<PathBuf> {
         let target = source.join_to(&self.project.root);
         Ok(if key.is_relative() {
@@ -94,20 +116,12 @@ impl Session {
                 }
             }
         }
-        let layers: Vec<_> = self
-            .layers()
-            .filter_map(|layer| layer.source.root())
-            .map(|layer| layer.canonicalize().map_or_else(|_| files::plain(layer), |path| files::strip_verbatim(&path)))
-            .collect();
+        let layers: Vec<_> = self.layers().filter_map(|layer| layer.source.root()).map(location).collect();
         for key in self.plan.links.keys() {
             let full = root.join(key);
-            let parent =
-                full.ancestors().skip(1).find_map(|p| p.canonicalize().ok()).map(|p| files::strip_verbatim(&p));
-            ensure!(
-                !layers.iter().any(|p| full.starts_with(p) || parent.as_ref().is_some_and(|dir| dir.starts_with(p))),
-                "{} overlaps the layer folder",
-                full.display()
-            );
+            let target = location(full.parent().context("a link needs a parent")?)
+                .join(full.file_name().context("a link needs a name")?.to_ascii_lowercase());
+            ensure!(!layers.iter().any(|p| target.starts_with(p)), "{} overlaps the layer folder", full.display());
             ensure!(
                 !key.ancestors().skip(1).any(|p| self.plan.links.contains_key(p)),
                 "nested link destination {}",

@@ -192,11 +192,23 @@ fn a_retired_link_cannot_be_saved_over_a_new_layer_file() {
     app.local(&format!("{LAYER}[links]\nfile='alias'\n"));
     app.folay(&["pull"]);
     app.local(LAYER);
-    mine.write("alias", "new file");
+    let name = if app.exists("ALIAS") { "ALIAS" } else { "alias" };
+    mine.write(name, "new file");
     app.folay(&["sync"]);
-    assert_eq!(app.read("alias"), "new file");
-    assert_eq!(mine.read("alias"), "new file");
-    assert!(!app.path().join("alias").is_symlink() && !mine.path().join("alias").is_symlink());
+    assert_eq!(app.read(name), "new file");
+    assert_eq!(mine.read(name), "new file");
+    assert!(!app.path().join(name).is_symlink() && !mine.path().join(name).is_symlink());
+}
+
+#[test]
+fn a_destination_cannot_create_an_absent_layer_directory_under_a_different_spelling() {
+    let w = World::new();
+    let app = w.project("app");
+    let data = w.folder("data", &[]);
+    w.folder("source", &[("item", "value")]);
+    app.local("stack=['mine','other']\n[layer.mine]\nfrom='../source'\n[layer.other]\nfrom='../data'\ndir='empty'\n[links]\nitem='../data/EMPTY/new'\n");
+    assert!(app.folay_fails(&["pull"]).contains("overlaps the layer"));
+    assert!(!data.exists("EMPTY"));
 }
 
 #[test]

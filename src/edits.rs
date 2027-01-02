@@ -31,7 +31,7 @@ impl Session {
         let placed = self.state.placed.keys().filter(|path| self.belongs(path));
         for path in self.plan.entries.keys().chain(placed).cloned().collect::<BTreeSet<_>>() {
             // What folay placed is still an edit when it changes, also where it can place nothing more.
-            if self.plan.aliases.contains(&path)
+            if self.is_alias(&path)
                 || self.plan.parked_path(&path)
                 || self.is_blocked(&path) && !self.state.placed.contains_key(&path)
                 || self.plan.is_generated(&path)
@@ -627,7 +627,7 @@ impl Session {
         let mut changed = false;
         for path in files {
             if self.is_blocked(&path)
-                || self.plan.aliases.contains(&path)
+                || self.is_alias(&path)
                 || self.plan.entries.contains_key(&path)
                 || self.state.placed.get(&path).is_some_and(|placed| self.is_ours(&path, placed))
             {
