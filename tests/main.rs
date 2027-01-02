@@ -12,6 +12,7 @@ mod git_command;
 mod inplace;
 mod integrations;
 mod offers;
+mod plain;
 mod project;
 mod providers;
 mod remotes;

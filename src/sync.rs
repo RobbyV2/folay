@@ -191,14 +191,14 @@ pub fn sync_all(cli: &Cli, paths: &[PathBuf], due: &Due, via: &Via) -> Result<()
         ensure!(!roots.is_empty(), "no project found. Name one, or list `projects` in the user config");
         Ok(roots)
     };
-    let roots = match Project::find(&git, &cli.folder) {
-        Ok(project) if paths.is_empty() => BTreeMap::from([(project.root.clone(), project)]),
-        _ if paths.is_empty() => {
-            let config = Places::user_config(&cli.set)?;
-            let named = found(watch::find_projects(&git, &cli.folder, &config.projects))?;
-            watch::overlays(named, &config)
-        }
-        _ => found(watch::find_projects(&git, &cli.folder, paths))?,
+    let roots = if !paths.is_empty() {
+        found(watch::find_projects(&git, &cli.folder, paths))?
+    } else if let Some(project) = Project::lookup(&git, &cli.folder)? {
+        BTreeMap::from([(project.root.clone(), project)])
+    } else {
+        let config = Places::user_config(&cli.set)?;
+        let named = found(watch::find_projects(&git, &cli.folder, &config.projects))?;
+        watch::overlays(named, &config)
     };
     let sync = |root: &Path| {
         let work = || run(cli, root, due, via, since);

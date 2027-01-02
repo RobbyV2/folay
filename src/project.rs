@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::config::LayerName;
+use crate::config::{LayerName, user_config_dir};
 use crate::files::{self, Content};
 use crate::git::{self, Git, Repo};
 use crate::path::RelPath;
@@ -104,7 +104,7 @@ struct Config {
     origin: Option<String>,
 }
 
-/// The git repository folay places files into.
+/// A checkout or a folder with a private, empty index outside it.
 #[derive(Clone)]
 pub struct Project {
     pub root: PathBuf,
@@ -116,12 +116,152 @@ pub struct Project {
     pub shared: PathBuf,
     /// What was placed in this worktree, and saved edits.
     pub own: PathBuf,
+    plain: bool,
+}
+
+/// A replacement at an old path must not inherit its edits or cleanup jobs.
+#[derive(PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Folder {
+    root: PathBuf,
+    inode: u64,
+    created: Option<SystemTime>,
+}
+
+impl Folder {
+    fn at(root: &Path) -> Result<Self> {
+        use cap_fs_ext::MetadataExt;
+        let dir = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+        let meta = dir.dir_metadata()?;
+        let created = meta.created().ok().map(cap_std::time::SystemTime::into_std);
+        Ok(Self { root: root.to_owned(), inode: meta.ino(), created })
+    }
+
+    fn data(folders: &Path, root: &Path) -> PathBuf {
+        folders.join(format!("{:.32}", blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex().as_str()))
+    }
+
+    fn read(data: &Path) -> Result<Self> {
+        Ok(serde_json::from_slice(&fs::read(data.join("folder"))?)?)
+    }
 }
 
 impl Project {
+    /// Only this user's explicit registration can make an ordinary folder a project.
+    pub fn init(git: &Git, from: &Path, dry_run: bool) -> Result<()> {
+        let root = files::strip_verbatim(&from.canonicalize()?);
+        let config = files::strip_verbatim(&std::path::absolute(user_config_dir()?)?);
+        ensure!(
+            !config.starts_with(&root) && !root.starts_with(&config),
+            "choose a folder separate from {}",
+            config.display()
+        );
+        ensure!(
+            !git.try_run(&Repo::at(&root), &["rev-parse", "--git-dir"])?.status.success()
+                && !root.ancestors().any(|path| path.join(".git").exists()),
+            "inside a git repository, use folay clone directly"
+        );
+        if let Some(project) = Self::registered(&root)? {
+            ensure!(project.root == root, "already inside {}", project.root.display());
+            println!("Already initialized {}", root.display());
+            return Ok(());
+        }
+        let folders = config.join("folders");
+        let data = Folder::data(&folders, &root);
+        if folders.is_dir() {
+            for other in fs::read_dir(&folders)? {
+                let other = other?.path();
+                if other.join("folder").is_file() {
+                    let child = Folder::read(&other)?.root;
+                    ensure!(!child.starts_with(&root) || !child.is_dir(), "already contains {}", child.display());
+                }
+            }
+        }
+        if dry_run {
+            println!("Would initialize {} in {}", root.display(), data.display());
+            return Ok(());
+        }
+        create_private(&folders)?;
+        let temp = tempfile::tempdir_in(&folders)?;
+        let repo = Repo { git_dir: Some(temp.path().to_owned()), ..Repo::at(&root) };
+        git.run(&repo, &["init", "-q", "--template="])?;
+        create_private(&temp.path().join("folay"))?;
+        fs::write(temp.path().join("folder"), serde_json::to_vec(&Folder::at(&root)?)?)?;
+        fs::rename(temp.path(), &data)?;
+        println!("Initialized {} in {}", root.display(), data.display());
+        Ok(())
+    }
+
+    fn registered(from: &Path) -> Result<Option<Self>> {
+        let folders = user_config_dir()?.join("folders");
+        if !folders.is_dir() {
+            return Ok(None);
+        }
+        for root in from.ancestors() {
+            if root.join(".git").exists() {
+                break;
+            }
+            let data = Folder::data(&folders, root);
+            if data.is_dir() {
+                ensure!(
+                    !data.is_symlink() && Folder::read(&data)? == Folder::at(root)?,
+                    "{} was replaced. Move its old records from {} before running folay init again",
+                    root.display(),
+                    data.display()
+                );
+                return Ok(Some(Self::new(root.to_owned(), data.clone(), data, true)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn is_plain(&self) -> bool {
+        self.plain
+    }
+
+    /// A plain folder's empty index knows nothing about a checkout under it.
+    pub fn check_paths<'a>(&self, paths: impl IntoIterator<Item = &'a RelPath>) -> Result<()> {
+        if self.is_plain() {
+            let mut seen = BTreeSet::new();
+            for path in paths {
+                for part in path.above().chain([path.as_str()]) {
+                    if !seen.insert(part) {
+                        continue;
+                    }
+                    let dir = self.root.join(part);
+                    if dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                        ensure!(
+                            !(dir.join(".git").try_exists()?
+                                || dir.join("HEAD").is_file() && dir.join("objects").is_dir()),
+                            "{part} is a separate repository"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn find(git: &Git, from: &Path) -> Result<Self> {
+        Self::lookup(git, from)?.with_context(|| {
+            format!("{} is not inside a git repository. Run folay init to use an ordinary folder", from.display())
+        })
+    }
+
+    /// Only absence, never a broken registration, permits a search for other projects.
+    pub fn lookup(git: &Git, from: &Path) -> Result<Option<Self>> {
         if let Some(project) = Self::discover(git, from)? {
-            return Ok(project);
+            if !project.is_plain()
+                && user_config_dir()?.join("folders").is_dir()
+                && let Some(old) = Self::registered(&files::strip_verbatim(&from.canonicalize()?))?
+            {
+                anyhow::bail!(
+                    "{} is now inside {}. Move its old records from {} before using the checkout",
+                    old.root.display(),
+                    project.root.display(),
+                    old.git_dir.display()
+                );
+            }
+            return Ok(Some(project));
         }
         // A shell inside a linked folder reports its physical path inside the worktree's Git directory.
         let absolute = files::strip_verbatim(&from.canonicalize()?);
@@ -138,10 +278,10 @@ impl Project {
                 && let Some(project) = Self::discover(git, root)?
                 && project.git_dir == data
             {
-                return Ok(project);
+                return Ok(Some(project));
             }
         }
-        anyhow::bail!("{} is not inside a git repository", from.display())
+        Self::registered(&absolute)
     }
 
     fn discover(git: &Git, from: &Path) -> Result<Option<Self>> {
@@ -155,8 +295,19 @@ impl Project {
         let mut next = || lines.next().context("git did not name the project's folders");
         let (root, git_dir) = (files::strip_verbatim(Path::new(next()?)), files::strip_verbatim(Path::new(next()?)));
         let common_dir = files::strip_verbatim(&fs::canonicalize(from.join(next()?))?);
+        // Git can discover the private repository when invoked from a directory link.
+        if git_dir.parent().is_some_and(|dir| dir.ends_with("folders")) {
+            let absolute = files::strip_verbatim(&root.canonicalize()?);
+            if git_dir == Folder::data(&user_config_dir()?.join("folders"), &absolute) {
+                return Self::registered(&absolute);
+            }
+        }
+        Ok(Some(Self::new(root, git_dir, common_dir, false)))
+    }
+
+    fn new(root: PathBuf, git_dir: PathBuf, common_dir: PathBuf, plain: bool) -> Self {
         let (shared, own) = (common_dir.join("folay"), git_dir.join("folay"));
-        Ok(Some(Self { root, git_dir, common_dir, shared, own }))
+        Self { root, git_dir, common_dir, shared, own, plain }
     }
 
     /// The folder with a layer's git data. A dry run makes new ones among its copies.
@@ -180,7 +331,7 @@ impl Project {
     }
 
     pub fn repo(&self) -> Repo {
-        Repo::at(&self.root)
+        Repo { git_dir: self.is_plain().then(|| self.git_dir.clone()), ..Repo::at(&self.root) }
     }
 
     /// Asks git for all at once. Names that cannot be read must not keep the caller from what it does with the rest.
@@ -201,6 +352,9 @@ impl Project {
     }
 
     pub fn branch(&self, git: &Git) -> Result<Option<String>> {
+        if self.is_plain() {
+            return Ok(None);
+        }
         git.ask(&self.repo(), &["symbolic-ref", "--short", "-q", "HEAD"])
     }
 

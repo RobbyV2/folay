@@ -844,12 +844,16 @@ pub fn find_projects(
     let mut roots = BTreeMap::new();
     for name in named {
         let Ok(path) = files::expand_tilde(base, &name.as_ref().to_string_lossy()) else { continue };
-        if !path.is_dir() {
-            search_glob(git, &path, &mut roots);
-        } else if let Ok(project) = Project::find(git, &path) {
-            roots.insert(project.root.clone(), project);
+        if path.is_dir() {
+            match Project::lookup(git, &path) {
+                Ok(Some(project)) => {
+                    roots.insert(project.root.clone(), project);
+                }
+                Ok(None) => search(git, &path, usize::MAX, |_| true, &mut roots),
+                Err(error) => eprintln!("{}: {error:#}", path.display()),
+            }
         } else {
-            search(git, &path, usize::MAX, |_| true, &mut roots);
+            search_glob(git, &path, &mut roots);
         }
     }
     roots

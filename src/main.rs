@@ -65,6 +65,7 @@ fn main() -> ExitCode {
 
 fn run(cli: &Cli) -> Result<ExitCode> {
     match &cli.command {
+        Command::Init => Project::init(&Git::find()?, &cli.folder, cli.dry_run)?,
         Command::Filter { side, path } => {
             let git = Git::find()?;
             hide::filter(&git, &Project::find(&git, &cli.folder)?, *side, path)?;

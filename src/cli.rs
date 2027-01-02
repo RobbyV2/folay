@@ -44,6 +44,9 @@ pub enum Command {
     #[command(flatten)]
     Overlay(Overlay),
 
+    /// Use this folder as an overlay target without creating a .git directory
+    Init,
+
     /// Started by git, for paths in .git/info/attributes
     #[command(hide = true)]
     Filter { side: Side, path: String },

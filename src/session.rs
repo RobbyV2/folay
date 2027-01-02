@@ -577,6 +577,9 @@ impl Session {
             });
         }
         self.plan = plan::resolve(&stack, &self.config.config.paths, &self.config.config.provider, &self.tracked)?;
+        let planned = self.plan.entries.keys().chain(self.plan.roots.keys());
+        let placed = self.state.placed.keys().chain(self.state.roots.keys());
+        self.project.check_paths(planned.chain(placed))?;
         if !self.plan.roots.is_empty() && !self.can_link() {
             let reason = "private working links require symlinks, use copy or protected on this system";
             let roots = self.plan.roots.keys().filter(|root| !self.plan.parked.contains(*root));

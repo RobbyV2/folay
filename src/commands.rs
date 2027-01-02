@@ -228,6 +228,7 @@ impl Session {
         from: Option<&str>,
         place: Option<config::Place>,
     ) -> Result<()> {
+        self.project.check_paths(paths)?;
         if let Some(name) = to
             && let Some(problem) = &self.layer(name)?.problem
         {
