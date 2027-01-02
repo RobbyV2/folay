@@ -113,17 +113,22 @@ on = ["event:external"]
     assert_eq!(app.git(&["config", "--get", "test.result"]), "one $two *");
 }
 
-struct Watcher(Child);
+struct Watcher(Child, std::path::PathBuf);
 
 impl Watcher {
-    fn start(app: &Dir) -> Self {
-        Self(app.spawn_folay(&["watch", ".", "--debounce-ms", "30"], &[]))
+    fn start(app: &Dir, w: &World) -> Self {
+        Self(app.spawn_folay(&["watch", ".", "--debounce-ms", "30"], &[]), w.path("home/log"))
     }
 
+    #[track_caller]
     fn until(&mut self, condition: impl Fn() -> bool) {
         let start = Instant::now();
         while !condition() {
-            assert!(self.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(25));
+            assert!(
+                self.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(25),
+                "{}",
+                fs::read_to_string(&self.1).unwrap_or_default()
+            );
             std::thread::sleep(Duration::from_millis(25));
         }
     }
@@ -159,17 +164,20 @@ fn the_watcher_wakes_for_files_idle_time_git_and_intervals() {
     app.local(&config);
     let preview = app.folay(&["--dry-run", "watch", "."]);
     assert!(preview.contains("clean scratch on idle") && app.exists("start"));
-    let mut watch = Watcher::start(&app);
+    let mut watch = Watcher::start(&app, &w);
     watch.until(|| !app.exists("start"));
     assert!(app.exists("created") && app.exists("gone") && app.exists("edited"));
     app.write("ready", "");
     fs::remove_file(app.path().join("busy")).unwrap();
     app.write("sub/a", "new");
     app.write("scratch/deep/file", "recent");
+    watch.until(|| !app.exists("created") && !app.exists("gone") && !app.exists("edited"));
     app.git(&["commit", "--allow-empty", "-qm", "another"]);
     watch.until(|| !app.exists("commit"));
     app.git(&["switch", "-qc", "new"]);
-    watch.until(|| jobs.iter().all(|(name, _)| !app.exists(name)) && !app.exists("scratch"));
+    watch.until(|| !app.exists("checkout"));
+    watch.until(|| !app.exists("scratch"));
+    watch.until(|| !app.exists("timer"));
     assert_eq!(app.read("sub/a"), "new");
     app.write("created", "should wait for reentry");
     app.write("ready", "still present");
@@ -187,7 +195,7 @@ fn user_signals_wake_only_the_selected_jobs() {
     for name in ["ready", "a", "b"] {
         app.write(name, "");
     }
-    let mut watch = Watcher::start(&app);
+    let mut watch = Watcher::start(&app, &w);
     watch.until(|| !app.exists("ready"));
     for (signal, path) in [("-USR1", "a"), ("-USR2", "b")] {
         assert!(app.exists(path));
@@ -227,4 +235,19 @@ fn an_idle_condition_can_gate_any_action() {
         .unwrap();
     app.folay(&["clean", "save"]);
     assert_eq!(app.git(&["config", "--get", "test.idle"]), "true");
+}
+
+#[test]
+fn a_short_git_write_cannot_consume_a_one_time_event() {
+    let w = World::new();
+    let app = w.project("app");
+    app.local("[cleanup.clear]\nremove='item'\non=['event:once']");
+    app.write("item", "ready");
+    app.write(".git/index.lock", "");
+    let mut clean = app.spawn_folay(&["clean", "--on", "event:once"], &[]);
+    std::thread::sleep(Duration::from_millis(350));
+    assert!(app.exists("item"));
+    fs::remove_file(app.path().join(".git/index.lock")).unwrap();
+    assert!(clean.wait().unwrap().success());
+    assert!(!app.exists("item"));
 }

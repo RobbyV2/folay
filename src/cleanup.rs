@@ -10,7 +10,7 @@ use crate::cli::Cli;
 use crate::config::{GitEvent, Loaded, Places, Trigger, parse_duration};
 use crate::git::Git;
 use crate::path::RelPath;
-use crate::project::Project;
+use crate::project::{GitIsWriting, Project};
 use crate::session::file_id;
 use crate::source::Maintenance;
 use crate::{remove, sync};
@@ -227,12 +227,28 @@ impl Job {
                 Ok(())
             }
             Action::Remove(path) => {
-                let _lock = if dry { project.read_lock()? } else { project.lock()? };
-                if !recheck()? {
-                    return Ok(());
-                }
                 let idle = self.idle().and_then(|(target, wait)| (target == path).then_some(wait));
-                remove::remove(git, project, loaded, path, idle, dry)
+                let attempt = || {
+                    let _lock = if dry { project.read_lock()? } else { project.lock()? };
+                    if !recheck()? {
+                        return Ok(());
+                    }
+                    remove::remove(git, project, loaded, path, idle, dry)
+                };
+                // A commit notification can arrive before Git releases the index.
+                let start = std::time::Instant::now();
+                loop {
+                    match attempt() {
+                        Err(error)
+                            if error.is::<GitIsWriting>()
+                                && event.is_some()
+                                && start.elapsed() < Duration::from_secs(3) =>
+                        {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        result => break result,
+                    }
+                }
             }
             Action::History(policy) => policy.apply(git, project, loaded, dry, recheck),
         }

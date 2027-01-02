@@ -308,6 +308,9 @@ impl Git {
         if let Some(git_dir) = &repo.git_dir {
             command.arg("--git-dir").arg(git_dir).arg("--work-tree").arg(&repo.work_tree);
         }
+        // Private layer clones can put a Git recovery ref beyond MAX_PATH.
+        #[cfg(windows)]
+        command.args(["-c", "core.longpaths=true"]);
         for (index, (key, value)) in repo.options.iter().enumerate() {
             if repo.config.contains_key(key) {
                 continue;

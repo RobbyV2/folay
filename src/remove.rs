@@ -12,7 +12,7 @@ use crate::files;
 use crate::git::Git;
 use crate::path::RelPath;
 use crate::plan::{CONFIG, Rules};
-use crate::project::Project;
+use crate::project::{GitIsWriting, Project};
 use crate::source;
 use crate::state::State;
 use crate::template::Engine;
@@ -183,12 +183,15 @@ fn ensure_unmanaged(git: &Git, project: &Project, loaded: &Loaded, path: &RelPat
     // Include intent-to-add entries and unmerged paths, even with names folay cannot place.
     let first = path.above().next().unwrap_or_else(|| path.as_str());
     let spec = format!(":(top,icase,literal){first}");
+    let lock = project.git_dir.join("index.lock");
+    ensure!(!lock.try_exists()?, GitIsWriting);
+    let stamp = project.index_stamp();
     let tracked = git.run(&project.repo(), &["--no-literal-pathspecs", "ls-files", "-z", "--", &spec])?;
     for name in tracked.split(|&b| b == 0).filter(|name| !name.is_empty()) {
         let name = String::from_utf8_lossy(name);
         ensure!(!overlaps(folded.as_path(), Path::new(&name.to_ascii_lowercase())), "{name} is tracked by git");
     }
-    ensure!(!project.git_dir.join("index.lock").try_exists()?, "git is at work in this project");
+    ensure!(!lock.try_exists()? && stamp == project.index_stamp(), GitIsWriting);
     Ok(())
 }
 

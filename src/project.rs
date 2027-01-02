@@ -38,7 +38,7 @@ pub struct Tracked {
 
 /// Git replaces its index as a whole.
 #[derive(PartialEq, Eq)]
-struct IndexStamp {
+pub(crate) struct IndexStamp {
     modified: SystemTime,
     len: u64,
     #[cfg(unix)]
@@ -137,7 +137,7 @@ impl Folder {
     }
 
     fn data(folders: &Path, root: &Path) -> PathBuf {
-        folders.join(format!("{:.32}", blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex().as_str()))
+        folders.join(format!("{:.24}", blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex().as_str()))
     }
 
     fn read(data: &Path) -> Result<Self> {
@@ -407,7 +407,7 @@ impl Project {
         self.tracked_in(git, &self.index(git, specs)?, ignore_case, specs)
     }
 
-    fn index_stamp(&self) -> Option<IndexStamp> {
+    pub(crate) fn index_stamp(&self) -> Option<IndexStamp> {
         let meta = self.git_dir.join("index").metadata().ok()?;
         #[cfg(unix)]
         let ino = std::os::unix::fs::MetadataExt::ino(&meta);

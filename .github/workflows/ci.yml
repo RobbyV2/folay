@@ -37,8 +37,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
         tests: ["remotes::", "--skip remotes::"]
+        # Keep Windows filesystem failures visible without waiting for all the Git round trips.
+        include:
+          - os: windows-latest
+            tests: "plain:: cleanup::"
+          - os: windows-latest
+            tests: "remotes::"
+          - os: windows-latest
+            tests: "--skip remotes:: --skip plain:: --skip cleanup::"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
