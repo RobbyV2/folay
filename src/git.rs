@@ -18,6 +18,7 @@ pub const OURS: &str = "edited here";
 
 const OLDEST: (u32, u32) = (2, 27);
 const CONFIG_HOOKS: (u32, u32) = (2, 54);
+const CONFIG_ENV: (u32, u32) = (2, 31);
 const NO_LAZY_FETCH: (u32, u32) = (2, 45);
 const PROMISOR_PACKS: (u32, u32) = (2, 29);
 /// Git reports progress every second. A connection that says nothing for this long is dead.
@@ -52,6 +53,8 @@ pub struct Repo {
     pub work_tree: PathBuf,
     /// Set if git's data is not in the working folder.
     pub git_dir: Option<PathBuf>,
+    /// A layer's ordered options, followed by folay's overrides.
+    pub options: Vec<(String, String)>,
     pub config: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
 }
@@ -182,6 +185,8 @@ impl Git {
             return Ok(Output { stderr: without_progress(&output.stderr), ..output });
         }
         let mut command = self.connected(repo);
+        // Credential helpers can open their own prompt even without a terminal.
+        command.args(["-c", "credential.interactive=false"]);
         // Git is silent about a pack while it takes it apart.
         if only_asks {
             command.args(["-c", "fetch.unpackLimit=1"]);
@@ -305,6 +310,18 @@ impl Git {
         if let Some(git_dir) = &repo.git_dir {
             command.arg("--git-dir").arg(git_dir).arg("--work-tree").arg(&repo.work_tree);
         }
+        for (index, (key, value)) in repo.options.iter().enumerate() {
+            if repo.config.contains_key(key) {
+                continue;
+            }
+            // Keep rendered layer values out of process arguments where Git allows it.
+            if self.version >= CONFIG_ENV {
+                let variable = format!("GIT_FOLAY_CONFIG_{index}");
+                command.arg(format!("--config-env={key}={variable}")).env(variable, value);
+            } else {
+                command.arg("-c").arg(format!("{key}={value}"));
+            }
+        }
         for (key, value) in &repo.config {
             command.arg("-c").arg(format!("{key}={value}"));
         }
@@ -348,4 +365,16 @@ pub fn text(output: &[u8]) -> Result<String> {
 fn parse_version(line: &str) -> Option<(u32, u32)> {
     let mut numbers = line.strip_prefix("git version ")?.split('.').map(str::parse);
     Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+}
+
+#[test]
+fn rendered_values_stay_off_modern_git_command_lines() {
+    let mut repo = Repo::default();
+    repo.options.push(("http.extraHeader".to_owned(), "test-value".to_owned()));
+    let mut git = Git { version: CONFIG_ENV, local_env: Vec::new(), unattended: false };
+    let command = git.connected(&repo);
+    assert!(!command.get_args().any(|arg| arg.to_string_lossy().contains("test-value")));
+    assert!(command.get_envs().any(|(_, value)| value == Some("test-value".as_ref())));
+    git.version = OLDEST;
+    assert!(git.connected(&repo).get_args().any(|arg| arg == "http.extraHeader=test-value"));
 }

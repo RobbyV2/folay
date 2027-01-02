@@ -88,13 +88,30 @@ pub struct Layer<A = Accept> {
     pub upstream: Option<String>,
     /// Edits to files this layer supplies go back to it.
     pub write: bool,
-    pub git: BTreeMap<String, String>,
+    pub git: BTreeMap<String, GitValues>,
     pub env: BTreeMap<String, String>,
     /// More remotes with the same history, by the names git has or gets for them.
     pub remotes: BTreeMap<RemoteName, Remote>,
     pub pull: When,
     pub push: When,
     pub accept: A,
+}
+
+/// Git reads some options, including credential helpers, in the order given.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged, expecting = "a string or list of strings")]
+pub enum GitValues {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl GitValues {
+    pub fn as_slice(&self) -> &[String] {
+        match self {
+            Self::One(value) => std::slice::from_ref(value),
+            Self::Many(values) => values,
+        }
+    }
 }
 
 impl<A> Layer<A> {
@@ -1150,6 +1167,7 @@ pub fn edited(text: &str, key: &str, value: Option<&str>) -> Result<String> {
     let mut document: DocumentMut = text.parse()?;
     let mut path = Key::parse(key).with_context(|| format!("{key:?} is not a key"))?;
     let parts: Vec<String> = path.iter().map(|p| p.get().to_owned()).collect();
+    let git_option = matches!(parts.as_slice(), [first, _, third, _] if first == "layer" && third == "git");
     let force_string = match parts.as_slice() {
         [first, ..] if first == "env" => true,
         [first, _, third, ..] if first == "layer" && matches!(third.as_str(), "env" | "git") => true,
@@ -1185,7 +1203,7 @@ pub fn edited(text: &str, key: &str, value: Option<&str>) -> Result<String> {
         }
         Some(value) => {
             let mut new = match value.parse::<toml_edit::Value>() {
-                Ok(parsed) if !force_string || parsed.is_str() => parsed,
+                Ok(parsed) if !force_string || parsed.is_str() || git_option && parsed.is_array() => parsed,
                 _ => toml_edit::Value::from(value),
             };
             match table.get_mut(name.get()) {

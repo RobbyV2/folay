@@ -270,7 +270,7 @@ impl Session {
                         ensure!(
                             made.holder == layer.holder
                                 && old.kind == history.kind
-                                && old.repo.config == history.repo.config
+                                && old.repo.options == history.repo.options
                                 && old.repo.env == history.repo.env,
                             "the settings changed during the clone, try again"
                         );

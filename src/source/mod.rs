@@ -232,10 +232,15 @@ pub fn open(
     let mut location = format!("{from}\n{at:?}\n{:?}", dir.as_ref().map(RelPath::as_str));
     let upstream_fork = resolve_upstream(project, engine, all_layers, layer.upstream.as_deref())?;
     let repo = |work_tree, git_dir| -> Result<Repo> {
-        let render = |values: &BTreeMap<String, String>| {
-            values.iter().map(|(k, v)| Ok((k.clone(), engine.render(v, None, None)?))).collect::<Result<_>>()
-        };
-        Ok(Repo { work_tree, git_dir, config: render(&layer.git)?, env: render(&layer.env)? })
+        let render = |value: &str| engine.render(value, None, None);
+        let mut options = Vec::new();
+        for (key, values) in &layer.git {
+            for value in values.as_slice() {
+                options.push((key.clone(), render(value)?));
+            }
+        }
+        let env = layer.env.iter().map(|(key, value)| Ok((key.clone(), render(value)?)));
+        Ok(Repo { work_tree, git_dir, options, env: env.collect::<Result<_>>()?, ..Repo::default() })
     };
     let remotes = remotes(project, engine, layer)?;
     let data = project.layer(name);
