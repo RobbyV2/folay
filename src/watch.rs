@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, anyhow, ensure};
 use globset::GlobBuilder;
 use notify::event::{CreateKind, MetadataKind, ModifyKind};
-use notify::{Event, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, EventKindMask, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher};
 use walkdir::WalkDir;
 
 use crate::cli::Cli;
@@ -176,17 +176,9 @@ pub fn watch(cli: &Cli, paths: &[PathBuf], debounce_ms: u64) -> Result<()> {
             for message in first.into_iter().chain(receiver.try_iter().take(1024)) {
                 match message {
                     Message::File(root, event) => {
-                        if let Some(project) = projects.get_mut(&root) {
+                        if let Some(project) = projects.get_mut(&root).filter(|project| !project.is_lost) {
                             project.see(&watch, event, now);
-                            if project.is_lost && !project.is_running() {
-                                look.wait = Duration::ZERO;
-                            }
-                        }
-                    }
-                    Message::Done(root, round, result) => {
-                        if let Some(project) = projects.get_mut(&root) {
-                            project.finish(&round, result, now);
-                            if project.is_lost && !project.is_running() {
+                            if project.is_lost {
                                 look.wait = Duration::ZERO;
                             }
                         }
@@ -198,9 +190,12 @@ pub fn watch(cli: &Cli, paths: &[PathBuf], debounce_ms: u64) -> Result<()> {
                             project.wake.wait = Duration::ZERO;
                         }
                     }
-                    Message::Cleaned(root, result) => {
-                        if let Some(project) = projects.get_mut(&root) {
-                            project.cleaned(result);
+                    Message::Done(..) | Message::Cleaned(..) => {
+                        if let Some(project) = finish(message, &mut projects, now)
+                            && project.is_lost
+                            && !project.is_running()
+                        {
+                            look.wait = Duration::ZERO;
                         }
                     }
                     Message::Settings => look.wait = Duration::ZERO,
@@ -218,16 +213,26 @@ pub fn watch(cli: &Cli, paths: &[PathBuf], debounce_ms: u64) -> Result<()> {
     }
 }
 
+fn finish(message: Message, projects: &mut BTreeMap<PathBuf, Watched>, now: SystemTime) -> Option<&Watched> {
+    match message {
+        Message::Done(root, round, result) => {
+            let project = projects.get_mut(&root)?;
+            project.finish(&round, result, now);
+            Some(project)
+        }
+        Message::Cleaned(root, result) => {
+            let project = projects.get_mut(&root)?;
+            project.cleaned(result);
+            Some(project)
+        }
+        _ => None,
+    }
+}
+
 /// Starts nothing new and waits for the rounds that are running.
 fn finish_all(receiver: &Receiver<Message>, projects: &mut BTreeMap<PathBuf, Watched>) -> Result<()> {
     while projects.values().any(Watched::is_running) {
-        match receiver.recv()? {
-            Message::Done(root, round, result) if let Some(project) = projects.get_mut(&root) => {
-                project.finish(&round, result, SystemTime::now());
-            }
-            Message::Cleaned(root, result) if let Some(project) = projects.get_mut(&root) => project.cleaned(result),
-            _ => {}
-        }
+        finish(receiver.recv()?, projects, SystemTime::now());
     }
     Ok(())
 }
@@ -281,8 +286,17 @@ impl Watch<'_> {
         said: &mut BTreeSet<(PathBuf, String)>,
     ) {
         projects.retain(|root, watched| {
-            watched.is_lost |= !found.contains_key(root) || !ids(&watched.project).is_ok_and(|ids| ids == watched.ids);
-            !watched.is_lost || watched.is_running()
+            if !found.contains_key(root) || !ids(&watched.project).is_ok_and(|ids| ids == watched.ids) {
+                watched.is_lost = true;
+                return watched.is_running();
+            }
+            // Keep the project's timers and running rounds when replacing a listener.
+            if watched.is_lost
+                && let Err(error) = watched.rescan(self)
+            {
+                complain(said, root, &error);
+            }
+            true
         });
         for (root, project) in found {
             if let Some(watched) = projects.get_mut(root) {
@@ -297,6 +311,13 @@ impl Watch<'_> {
                 Err(error) => complain(said, root, &error),
             }
         }
+    }
+
+    fn listen(&self, root: &Path) -> notify::Result<Box<dyn Watcher>> {
+        let (sender, at) = (self.sender.clone(), root.to_owned());
+        listen(root, RecursiveMode::Recursive, move |event| {
+            let _ = sender.send(Message::File(at.clone(), event));
+        })
     }
 
     fn preview(&self, found: &BTreeMap<PathBuf, Project>) -> Result<()> {
@@ -372,10 +393,7 @@ fn ids(project: &Project) -> std::io::Result<[FileId; 2]> {
 impl Watched {
     fn new(watch: &Watch, project: Project) -> Result<Self> {
         let lock = project.watch_lock()?.context("another folay watches it")?;
-        let (sender, at) = (watch.sender.clone(), project.root.clone());
-        let watcher = listen(&project.root, RecursiveMode::Recursive, move |event| {
-            let _ = sender.send(Message::File(at.clone(), event));
-        })?;
+        let watcher = watch.listen(&project.root)?;
         let mut new = Self {
             head: Head::read(&watch.git, &project),
             cleanup: cleanup::Schedule::default(),
@@ -402,6 +420,17 @@ impl Watched {
         };
         new.want(None, SystemTime::now(), Duration::ZERO);
         Ok(new)
+    }
+
+    fn rescan(&mut self, watch: &Watch) -> Result<()> {
+        self.watcher = watch.listen(&self.project.root)?;
+        self.outside.clear();
+        self.records = None;
+        self.is_lost = false;
+        let now = SystemTime::now();
+        self.want(None, now, Duration::ZERO);
+        self.fire(Trigger::Change, now, Duration::ZERO);
+        self.cleanup.rescan(&self.project.root, now)
     }
 
     fn is_running(&self) -> bool {
@@ -881,15 +910,21 @@ fn listen(
             send(event);
         }
     };
-    let options = notify::Config::default().with_follow_symlinks(false).with_poll_interval(Duration::from_secs(5));
+    // Opening subdirectories during recursive registration can itself fill the native event queue.
+    let options = notify::Config::default()
+        .with_event_kinds(EventKindMask::CORE)
+        .with_follow_symlinks(false)
+        .with_poll_interval(Duration::from_secs(5));
     let start = |mut watcher: Box<dyn Watcher>| {
         watcher.watch(folder, mode)?;
         Ok(watcher)
     };
-    RecommendedWatcher::new(forward.clone(), options).and_then(|watcher| start(Box::new(watcher))).or_else(|error| {
-        eprintln!("folay watch: falling back to polling for {}: {error}", folder.display());
-        start(Box::new(PollWatcher::new(forward, options)?))
-    })
+    RecommendedWatcher::new(forward.clone(), options.clone()).and_then(|watcher| start(Box::new(watcher))).or_else(
+        |error| {
+            eprintln!("folay watch: falling back to polling for {}: {error}", folder.display());
+            start(Box::new(PollWatcher::new(forward, options)?))
+        },
+    )
 }
 
 /// Edits that their layers do not have yet, by their hash. One without it takes the path out.
@@ -1091,10 +1126,19 @@ mod tests {
         let (mut projects, mut said) = (BTreeMap::new(), BTreeSet::new());
         watch.follow(&found, &mut projects, &mut said);
         let watched = projects.get_mut(&root).unwrap();
+        let change = (Trigger::Change, None);
+        watched.clocks.insert(change.clone(), None);
+        watched.wanted.get_mut(&None).unwrap().running = true;
+        watched.cleanup.running = Some("daily".to_owned());
         // Stands for a folder that nobody heard of.
         watched.watcher.unwatch(&root).unwrap();
         watched.see(&watch, Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)), SystemTime::now());
         watch.follow(&found, &mut projects, &mut said);
+        let watched = &projects[&root];
+        assert!(!watched.is_lost);
+        assert_eq!(watched.cleanup.running.as_deref(), Some("daily"));
+        assert!(watched.wanted[&None].running && watched.wanted[&None].quiet.is_some());
+        assert!(watched.wanted.contains_key(&Some(change)));
         while receiver.try_recv().is_ok() {}
         fs::write(root.join("A"), "").unwrap();
         assert!(receiver.recv_timeout(Duration::from_secs(20)).is_ok());

@@ -97,6 +97,20 @@ impl Schedule {
         }
     }
 
+    /// Recover filesystem conditions without replaying startup or moving interval deadlines.
+    pub(super) fn rescan(&mut self, root: &Path, now: SystemTime) -> Result<()> {
+        for task in self.tasks.values_mut() {
+            for alarm in &mut task.alarms {
+                if alarm.event == Event::Idle {
+                    *alarm = Alarm::new(&task.job, &alarm.event, root, now)?;
+                } else {
+                    alarm.check(root, now, Duration::ZERO)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn see(&mut self, root: &Path, name: &RelPath, now: SystemTime, wait: Duration) -> Result<()> {
         let touches = |path: &RelPath| path == name || name.is_below(path) || path.is_below(name);
         for task in self.tasks.values_mut() {
@@ -181,5 +195,31 @@ impl Watched {
             Ok(lines) => speaking_for(&self.project.root, || lines.iter().for_each(|line| eprintln!("{line}"))),
             Err(error) => self.complain(&error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rescan_recovers_a_missed_file_without_restarting_the_daily_job() {
+        let root = tempfile::tempdir().unwrap();
+        let jobs = serde_json::from_str(
+            r#"{"daily":{"on":["startup","1d"],"remove":"old"},"ready":{"on":["present:go"],"remove":"work"}}"#,
+        )
+        .unwrap();
+        let start = SystemTime::now();
+        let mut schedule = Schedule::default();
+        schedule.load(&jobs, root.path(), start).unwrap();
+        assert_eq!(schedule.next(start).1, Some(("daily".to_owned(), Event::Startup)));
+        schedule.running = None;
+        std::fs::write(root.path().join("go"), "").unwrap();
+        let now = start + Duration::from_hours(1);
+        schedule.rescan(root.path(), now).unwrap();
+        schedule.load(&jobs, root.path(), now).unwrap();
+        assert_eq!(schedule.next(now).1.unwrap().0, "ready");
+        schedule.running = None;
+        assert_eq!(schedule.next(now), (Some(Duration::from_hours(23)), None));
     }
 }

@@ -30,7 +30,7 @@ etcetera = "0.11"
 gix-url = "0.41"
 globset = "0.4"
 minijinja = "3"
-notify = "8"
+notify = "9"
 same-file = "1"
 similar = "3"
 serde = { version = "1", features = ["derive"] }

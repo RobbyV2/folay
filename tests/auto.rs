@@ -349,6 +349,35 @@ fn watch_saves_directory_edits_and_restores_them_after_checkout() {
     assert_eq!(src.read("notes/A"), "original");
 }
 
+#[test]
+fn watch_pushes_directory_edits_to_both_remotes_after_git_status() {
+    let w = World::new();
+    let origin = w.remote("origin", &[("app/notes/A", "original\n")]);
+    let shared = w.checkout(&origin, "shared");
+    shared.git(&["remote", "add", "mirror", &w.remote("mirror", &[])]);
+    shared.git(&["push", "-q", "mirror", "HEAD"]);
+    let remotes = ["origin.git", "mirror.git"].map(|name| w.folder(name, &[]));
+    let p = w.project("app");
+    p.local(
+        "stack = ['mine']\n[layer.mine]\nfrom = '../shared'\ndir = 'app'\nplace = 'copy'\n\
+         pull = ['change']\npush = ['change']\n[layer.mine.remotes.mirror]\n\
+         [paths]\n'notes/' = { place = 'directory' }\n\
+         [cleanup.pack]\non = ['startup', '1d']\nhistory = { layer = 'mine', gc = true }\n",
+    );
+    p.folay(&["pull"]);
+    let _watcher = Watcher::start(&p, &[]);
+    let home = w.folder("home", &[]);
+    let log = || home.read("log");
+    assert!(wait_until(|| log().contains("Ran git gc")), "{}", log());
+
+    p.write("notes/A", "original\nedited\n");
+    p.folay(&["git", "status", "-sb"]);
+    assert_eq!(shared.read("app/notes/A"), "original\nedited\n");
+    let sent = || remotes.iter().all(|remote| remote.git(&["show", "main:app/notes/A"]) == "original\nedited");
+    assert!(wait_until(sent), "{}", log());
+    assert_eq!(log().matches("Ran git gc").count(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn watch_pushes_backed_files_and_new_directory_entries_from_a_linked_worktree() {
