@@ -213,7 +213,9 @@ impl Opened {
 pub fn location(engine: &Engine, layer: &Layer) -> Result<(String, Option<RelPath>)> {
     let from = layer.from.as_deref().context("no config says where it is from")?;
     let dir = field(engine, layer.dir.as_deref())?.map(|dir| RelPath::parse(dir.trim_end_matches('/'))).transpose()?;
-    Ok((engine.render(from, None, None)?, dir))
+    let from = engine.render(from, None, None)?;
+    ensure!(!from.is_empty(), "the layer source resolved to an empty path");
+    Ok((from, dir))
 }
 
 fn field(engine: &Engine, value: Option<&str>) -> Result<Option<String>> {

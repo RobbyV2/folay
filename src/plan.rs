@@ -379,6 +379,9 @@ fn pattern_can_overlap_folder(inner: &Pattern, folder: &RelPath) -> bool {
 /// Where every path of the overlay comes from, how it appears and where edits to it go.
 #[derive(Default)]
 pub struct Plan {
+    /// Additional local names for managed paths. Absolute destinations are outside the project.
+    pub links: BTreeMap<std::path::PathBuf, RelPath>,
+    pub aliases: BTreeSet<RelPath>,
     pub entries: BTreeMap<RelPath, Entry>,
     /// Layers whose version is hidden by a higher one, highest first.
     pub below: BTreeMap<RelPath, Vec<LayerName>>,

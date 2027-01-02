@@ -325,6 +325,16 @@ pub enum Overlay {
   folay config --to local --unset 'paths."notes/"'
   folay config --to local layer.mine.pull '["checkout", "15m"]'
 
+Additional symlinks to a managed file or directory. Relative names start at the project root.
+Review external destinations before accepting shared settings. Preview with folay --dry-run pull.
+  folay config --to local 'links."prefs.json"' '~/editor/settings.json'
+  folay config 'links."notes"' '["docs/local", "{{ config_dir }}/editor/notes"]'
+  folay config --to local 'links."notes"' '[]'
+  folay status -v
+
+Templates can use hostname, os, arch, home, config_dir, data_dir, cache_dir and env.NAME.
+Within a project, root is its full path and folder its local name. An empty destination skips a link.
+
 More remotes of a layer, which folay keeps equal. One is enough to go on:
   folay config layer.mine.remotes.backup.from git@host:me/overlays.git
   folay config --to local layer.mine.remotes.github {}      (as the checkout's git config has it)
@@ -346,8 +356,12 @@ pub enum Side {
 
 #[derive(Args)]
 pub struct CloneArgs {
-    /// A git address, or the path of a repository or folder
+    /// A Git address or local path. Templates such as "{{ root }}/../assets" are evaluated in each project.
     pub source: String,
+
+    /// Store local paths (including extra remotes) relative to the project root. Leave URLs and templates intact.
+    #[arg(long)]
+    pub relative: bool,
 
     /// What to call the layer. The last part of the source if not given
     #[arg(long)]

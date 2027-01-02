@@ -564,6 +564,18 @@ impl Files {
         self.link(path, Link::Symlink, target)
     }
 
+    /// Leave replacements and the containing folder alone, including outside the project.
+    pub fn unlink(&self, path: &RelPath, text: &Path) -> Result<()> {
+        let (parent, name) = match self.leaf(path.as_path(), false) {
+            Err(error) if is_missing(&error) => return Ok(()),
+            result => result?,
+        };
+        if parent.read_link_contents(name).is_ok_and(|actual| actual == text) {
+            parent.remove_file_or_symlink(name)?;
+        }
+        Ok(())
+    }
+
     /// Writes through the file that is there, which keeps its owner, permissions and other names. If that is cut short,
     /// it has the beginning of the new text. Returns false if there is no file to write through.
     pub fn overwrite(&self, path: &RelPath, seen: Option<&Hash>, content: &Content) -> Result<bool> {

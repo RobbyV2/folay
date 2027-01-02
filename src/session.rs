@@ -577,6 +577,7 @@ impl Session {
             });
         }
         self.plan = plan::resolve(&stack, &self.config.config.paths, &self.config.config.provider, &self.tracked)?;
+        self.plan_links()?;
         let planned = self.plan.entries.keys().chain(self.plan.roots.keys());
         let placed = self.state.placed.keys().chain(self.state.roots.keys());
         self.project.check_paths(planned.chain(placed))?;
@@ -737,6 +738,7 @@ impl Session {
     }
 
     fn settle_inner(&mut self, render: Render) -> Result<()> {
+        self.place_links(true)?;
         let moved = self.release()?;
         if moved && !self.is_dry() && !self.faults.is_empty() {
             // What left can have been the fault, and edits at that name are not saved yet.
@@ -765,6 +767,7 @@ impl Session {
         };
         if self.is_dry() {
             if !self.quiet {
+                self.place_links(false)?;
                 for step in &steps {
                     step.announce();
                 }
@@ -823,6 +826,7 @@ impl Session {
             crate::hooks::sync_hooks(&self.git, &self.project, &self.config)?;
         }
         self.refresh_replaced()?;
+        self.place_links(false)?;
         self.state.store()
     }
 
@@ -1476,6 +1480,7 @@ impl Session {
         let mut below_changed_all = self.below_changed_map()?;
         let mut status_engine: Option<Engine> = None;
         let mut problems = self.known_problems();
+        let links = self.link_status(selected, &mut problems);
         problems.extend(self.nameless_settings()?);
         let unfinished = "its upload is not done, and its metadata waits. Run folay push";
         problems.extend(self.state.uploading.keys().map(|path| (path.to_string(), unfinished.to_owned())));
@@ -1546,6 +1551,7 @@ impl Session {
         ensure!(
             selected.is_empty()
                 || !paths.is_empty()
+                || !links.is_empty()
                 || !left.is_empty()
                 || !skipped.is_empty()
                 || !removed.is_empty()
@@ -1554,6 +1560,7 @@ impl Session {
         );
         let status = Status {
             layers: self.layer_status()?,
+            links,
             paths,
             removed,
             left,

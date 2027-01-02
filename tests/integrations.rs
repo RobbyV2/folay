@@ -9,6 +9,71 @@ use serde_json::{Value, json};
 use crate::world::World;
 
 #[test]
+fn templates_distinguish_the_device_and_checkout_from_the_git_origin() {
+    let w = World::new();
+    let p = w.project("home/local name");
+    p.git(&["remote", "set-url", "origin", "https://example.test/org/repo.git"]);
+    p.write("sub/file", "");
+    p.local(
+        r#"[env]
+ORIGIN = "{{ host }}/{{ owner }}/{{ project }}"
+ROOT = "{{ root }}"
+FOLDER = "{{ folder }}"
+MACHINE = "{{ hostname | default('') }}"
+PLATFORM = "{{ os }}/{{ arch }}"
+HOME_DIR = "{{ home }}"
+CONFIG = "{{ config_dir }}"
+DATA = "{{ data_dir }}"
+CACHE = "{{ cache_dir }}"
+STATE = "{{ state_dir | default('') }}"
+RUNTIME = "{{ runtime_dir | default('') }}"
+"#,
+    );
+    let values: Value = serde_json::from_str(&p.at("sub").folay(&["env", "--json"])).unwrap();
+    assert_eq!(values["ORIGIN"], "example.test/org/repo");
+    assert_eq!(values["FOLDER"], "local name");
+    assert_eq!(values["MACHINE"], hostname::get().unwrap_or_default().to_str().unwrap_or_default());
+    assert_eq!(values["PLATFORM"], format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH));
+    let path = |key: &str| std::path::Path::new(values[key].as_str().unwrap());
+    assert_eq!(path("ROOT").canonicalize().unwrap(), p.path().canonicalize().unwrap());
+    assert_eq!(path("HOME_DIR"), w.path("home"));
+    for key in ["CONFIG", "DATA", "CACHE"] {
+        assert!(path(key).is_absolute(), "{values}");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(path("CONFIG"), w.path("home/config"));
+        assert!(path("STATE").is_absolute());
+        assert_eq!(values["RUNTIME"], "");
+    }
+}
+
+#[test]
+fn project_lists_use_device_and_user_values_before_discovery() {
+    let w = World::new();
+    let base = w.project("home/base");
+    base.local("");
+    let selected = w.project(&format!("home/{}/chosen", std::env::consts::ARCH));
+    selected.local("");
+    w.project("home/literal{braces}").local("");
+    w.user_config(
+        r#"projects = ["{{ home }}/{{ arch }}/{{ env.SLOT }}", "~/literal{braces}", "{{ env.OPTIONAL | default('') }}"]
+[env]
+SLOT = "chosen"
+UNUSED = "{{ missing }}"
+"#,
+    );
+    let preview = base.folay(&["--dry-run", "watch"]);
+    assert!(preview.contains("chosen (debounce") && preview.contains("literal{braces} (debounce"), "{preview}");
+    assert!(!preview.contains("base (debounce"), "{preview}");
+    assert!(!selected.folay(&["--dry-run", "service", "install"]).contains("Would add"));
+    let other = base.folay_env(&["--dry-run", "watch"], &[("FOLAY_ENV__SLOT", OsStr::new("absent"))]);
+    assert!(!other.contains("chosen (debounce"), "{other}");
+    w.user_config(r#"projects = ["{% if false %}~/base{% endif %}"]"#);
+    assert_eq!(base.folay(&["--dry-run", "watch"]), "Would watch no projects");
+}
+
+#[test]
 fn get_from_a_checkout_reads_only_listed_files_and_saved_edits() {
     let w = World::new();
     let p = w.project("app");

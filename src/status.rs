@@ -13,6 +13,9 @@ pub struct Status {
     /// Lowest first.
     pub layers: Vec<LayerStatus>,
     pub paths: Vec<PathStatus>,
+    /// Resolved destinations and their managed paths.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<std::path::PathBuf, RelPath>,
     /// Paths that the next push takes out of a layer.
     pub removed: BTreeMap<LayerName, BTreeSet<RelPath>>,
     /// Paths a layer holds and the project keeps.
@@ -146,6 +149,11 @@ impl fmt::Display for Status {
                 let source =
                     path.layer.as_ref().map(LayerName::as_str).or(path.generated.as_deref()).unwrap_or("generated");
                 writeln!(f, "  {} ({source}): {}", path.path, facts.join(", "))?;
+            }
+        }
+        if f.alternate() {
+            for (target, source) in &self.links {
+                writeln!(f, "  {} -> {source}", target.display())?;
             }
         }
         for (layer, paths) in &self.removed {

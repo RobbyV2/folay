@@ -174,6 +174,13 @@ fn ensure_unmanaged(git: &Git, project: &Project, loaded: &Loaded, path: &RelPat
     let folded = path.folded();
     if project.own.join("state.json").try_exists()? {
         let state = State::load(project)?;
+        for link in state.links.keys().filter(|key| key.is_relative()) {
+            ensure!(
+                !overlaps(folded.as_path(), Path::new(&link.as_os_str().to_ascii_lowercase())),
+                "{} is an overlay link",
+                link.display()
+            );
+        }
         let known = state.placed.keys().chain(state.roots.keys()).chain(&state.protected).chain(state.uploading.keys());
         let saved = state.holders().flat_map(|holder| state.edits(holder).map(|(file, _)| file));
         for other in known.chain(saved) {

@@ -45,6 +45,28 @@ The watcher sends edits after a short pause and checks the remote about once a m
 
 Folay merges independent edits. When edits overlap, `folay status` names the file. Run `folay pull`, resolve the marked lines and run `folay push`.
 
+## Paths across devices
+
+Use `folay clone --relative ../shared` to move a project and its sibling layer together. Folay resolves the argument from your current directory and saves the path relative to the project root. This also works for local `--remote name=path` values. URLs and templates keep their spelling.
+
+For different layouts, put one rule in the shared layer and choose the local value on each machine. For example, run `folay config --to local env.EDITOR_DIR ~/tools/editor` on one machine and use a different directory on the other.
+
+```toml
+[paths]
+"snippets/" = { place = "directory" }
+
+[links]
+"theme.json" = ["{{ env.EDITOR_DIR }}/theme.json", "preview/{{ path }}"]
+snippets = "{{ config_dir }}/editor/snippets"
+"keys.conf" = "{{ '~/keyboard.conf' if os == 'linux' else '' }}"
+```
+
+Each link gives a managed file or directory another name. An empty result skips that destination. Relative names start at the project root, even from a subdirectory. Use `~/` for home or an absolute path for another location. Edits through a link sync under the original name. Prefer a directory link for editors that replace files on save. Replacing an individual symlink disconnects that name, and Folay leaves the replacement alone.
+
+Review destinations before accepting settings, especially paths outside the project. Use `folay --dry-run pull` to preview and `folay status -v` to inspect them. Folay requires OS symlink support, leaves existing files alone and hides links in the project from Git. Change a destination with `folay config --to local 'links."theme.json"' other/theme.json` or set it to `'[]'` to disable the links here. Removing a rule withdraws matching links.
+
+Templates can use `hostname` (this machine), `os`, `arch`, `home`, `config_dir`, `data_dir`, `cache_dir` and, where available, `state_dir` and `runtime_dir`. The user setting `projects = ["{{ home }}/work/{{ env.TEAM }}/*"]` can use these values before discovery. Within a project, `root` is its absolute path, `folder` is its actual directory name, and `project`, `owner` and `host` can describe the Git origin. For instance, a source of `"{{ root }}/../{{ folder }}-assets"` follows the local name of a checkout.
+
 ## Several remotes
 
 A layer can have more than one remote. Folay keeps them equal, and any one of them is enough to go on.

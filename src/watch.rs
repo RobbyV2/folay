@@ -249,11 +249,11 @@ impl Watch<'_> {
     /// Reads the user config again and finds the projects with an overlay that `paths` names, or else its list, or the
     /// current one.
     fn find(&mut self, paths: &[PathBuf], starting: bool) -> Result<(BTreeMap<PathBuf, Project>, bool)> {
-        let config = Places::user_config(&self.cli.set)?;
+        let (config, listed) = Places::user_config(&self.cli.set)?;
         self.isolate = config.isolate;
         let found = if !paths.is_empty() {
             find_projects(&self.git, &self.cli.folder, paths)
-        } else if !config.projects.is_empty() {
+        } else if listed {
             find_projects(&self.git, &self.cli.folder, &config.projects)
         } else {
             match Project::find(&self.git, &self.cli.folder) {
@@ -271,7 +271,7 @@ impl Watch<'_> {
         };
         let direct = if !paths.is_empty() {
             paths.iter().all(|name| known(name.as_os_str()))
-        } else if !config.projects.is_empty() {
+        } else if listed {
             config.projects.iter().all(|name| known(OsStr::new(name)))
         } else {
             known(OsStr::new("."))

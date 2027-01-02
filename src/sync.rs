@@ -196,7 +196,7 @@ pub fn sync_all(cli: &Cli, paths: &[PathBuf], due: &Due, via: &Via) -> Result<()
     } else if let Some(project) = Project::lookup(&git, &cli.folder)? {
         BTreeMap::from([(project.root.clone(), project)])
     } else {
-        let config = Places::user_config(&cli.set)?;
+        let (config, _) = Places::user_config(&cli.set)?;
         let named = found(watch::find_projects(&git, &cli.folder, &config.projects))?;
         watch::overlays(named, &config)
     };

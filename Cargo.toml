@@ -29,6 +29,7 @@ ctrlc = { version = "3", features = ["termination"] }
 etcetera = "0.11"
 gix-url = "0.41"
 globset = "0.4"
+hostname = "0.4"
 minijinja = "3"
 notify = "9"
 same-file = "1"

@@ -127,15 +127,15 @@ impl Session {
 
     /// The source is opened first. If that fails, no settings are written.
     pub fn clone_layer(&mut self, folder: &Path, args: &CloneArgs) -> Result<()> {
+        let stored = |text: &str| self.clone_address(folder, text, args.relative);
+        let from = stored(&args.source)?;
         let name = match &args.name {
             Some(name) => LayerName::parse(name)?,
-            None => LayerName::parse(&name_of(&self.address(folder, args)?)).context("name the layer with --name")?,
+            None => LayerName::parse(&name_of(&self.address(&from)?)).context("name the layer with --name")?,
         };
         let known = self.config.config.layer.get(&name);
         let taken = known.is_some_and(|layer| layer.from.is_some()) || self.config.order.contains(&name);
         ensure!(!taken, "there is a layer {name} already, choose another name with --name");
-        let from =
-            if source::is_url(&args.source) { args.source.clone() } else { files::portable(folder, &args.source)? };
         let place = args.place.map(|place| place.to_string());
         let values = [
             ("from", Some(&from)),
@@ -154,8 +154,7 @@ impl Session {
             let key = format!("layer.{name}.remotes.{}", RemoteName::parse(remote)?.as_str());
             definition.push(match address {
                 None => (key, "{}".to_owned()),
-                Some(url) if source::is_url(url) => (format!("{key}.from"), config::quoted_value(url)),
-                Some(path) => (format!("{key}.from"), config::quoted_value(&files::portable(folder, path)?)),
+                Some(path) => (format!("{key}.from"), config::quoted_value(&stored(path)?)),
             });
         }
         // A layer on top is the user's, and what is below it may be shared with others who have no use for it.
@@ -192,17 +191,40 @@ impl Session {
         Ok(())
     }
 
+    /// Literal arguments start in the caller's folder. Stored paths and templates start at the project root.
+    fn clone_address(&self, folder: &Path, text: &str, relative: bool) -> Result<String> {
+        if source::is_url(text) || text.contains("{{") || text.contains("{%") || text.contains("{#") {
+            return Ok(text.to_owned());
+        }
+        if !relative {
+            return files::portable(folder, text);
+        }
+        let path = files::expand_tilde(&files::strip_verbatim(&folder.canonicalize()?), text)?;
+        // A secondary remote can be offline when the layer is registered.
+        let target = path.canonicalize().map_or_else(|_| files::plain(&path), |p| files::strip_verbatim(&p));
+        let root = files::strip_verbatim(&self.project.root.canonicalize()?);
+        let local = files::relative_path(&root, &target).context("cannot make this path relative to the project")?;
+        let value = local.to_str().context("a layer address must be UTF-8")?;
+        let mut value = if cfg!(windows) { value.replace('\\', "/") } else { value.to_owned() };
+        if value == "~" || value.starts_with("~/") || source::is_url(&value) {
+            value.insert_str(0, "./");
+        }
+        Ok(value)
+    }
+
     /// Settings name their layer, so one repository has to get one name on every device, also from a checkout.
-    fn address(&self, folder: &Path, args: &CloneArgs) -> Result<String> {
-        if !source::is_url(&args.source) {
-            let path = files::expand_tilde(&folder.canonicalize()?, &args.source)?;
+    fn address(&self, from: &str) -> Result<String> {
+        let from = self.full_engine()?.render(from, None, None)?;
+        ensure!(!from.is_empty(), "the layer source resolved to an empty path");
+        if !source::is_url(&from) {
+            let path = files::expand_tilde(&self.project.root, &from)?;
             if path.join(".git").exists()
                 && let Some(origin) = self.git.ask(&Repo::at(&path), &["config", "--get", "remote.origin.url"])?
             {
                 return Ok(origin);
             }
         }
-        Ok(args.source.clone())
+        Ok(from)
     }
 
     fn stage_local(&mut self, key: &str, value: &str) -> Result<()> {
@@ -1628,7 +1650,7 @@ impl Session {
     }
 
     /// A path from the command line, which is relative to the folder folay was started in.
-    pub fn path(&self, folder: &Path, text: &Path) -> Result<RelPath> {
+    pub fn path(&self, folder: &Path, text: &Path, follow: bool) -> Result<RelPath> {
         let base = files::strip_verbatim(&folder.canonicalize()?);
         let root = files::strip_verbatim(&self.project.root.canonicalize()?);
         let base = match &self.working {
@@ -1636,10 +1658,15 @@ impl Session {
             _ => base,
         };
         let plain = files::plain(&base.join(files::strip_verbatim(text)));
-        let inside = plain.strip_prefix(&root).ok();
-        let parts = inside.and_then(|path| path.iter().map(|part| part.to_str()).collect::<Option<Vec<_>>>());
-        let parts = parts.with_context(|| format!("{} is not inside the project", text.display()))?;
-        RelPath::parse(&parts.join("/"))
+        for (key, source) in &self.plan.links {
+            if let Ok(rest) = plain.strip_prefix(root.join(key)) {
+                ensure!(follow, "{} is a link, use {source} instead", text.display());
+                return crate::links::relative(&source.as_path().join(rest));
+            }
+        }
+        let inside =
+            plain.strip_prefix(&root).with_context(|| format!("{} is not inside the project", text.display()))?;
+        crate::links::relative(inside)
     }
 }
 

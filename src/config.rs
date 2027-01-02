@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use toml_edit::{DocumentMut, Item, Key, Table, TableLike};
 
 use crate::access::Access;
+use crate::path::RelPath;
 use crate::project::Project;
 
 /// Built-in defaults, at the bottom of the hierarchy. Any other config file overrides them.
@@ -67,6 +68,8 @@ pub struct Config<A = Accept> {
     pub stack: Vec<LayerName>,
     pub layer: BTreeMap<LayerName, Layer<A>>,
     pub paths: BTreeMap<String, Rule>,
+    /// Additional names for a managed file or folder on this device.
+    pub links: BTreeMap<RelPath, Values>,
     pub env: BTreeMap<EnvKey, String>,
     pub provider: BTreeMap<String, Provider>,
     pub cleanup: BTreeMap<String, crate::cleanup::Job>,
@@ -89,7 +92,7 @@ pub struct Layer<A = Accept> {
     pub upstream: Option<String>,
     /// Edits to files this layer supplies go back to it.
     pub write: bool,
-    pub git: BTreeMap<String, GitValues>,
+    pub git: BTreeMap<String, Values>,
     pub env: BTreeMap<String, String>,
     /// More remotes with the same history, by the names git has or gets for them.
     pub remotes: BTreeMap<RemoteName, Remote>,
@@ -98,15 +101,15 @@ pub struct Layer<A = Accept> {
     pub accept: A,
 }
 
-/// Git reads some options, including credential helpers, in the order given.
+/// An ordered list with a shorthand for one value.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged, expecting = "a string or list of strings")]
-pub enum GitValues {
+pub enum Values {
     One(String),
     Many(Vec<String>),
 }
 
-impl GitValues {
+impl Values {
     pub fn as_slice(&self) -> &[String] {
         match self {
             Self::One(value) => std::slice::from_ref(value),
@@ -688,16 +691,33 @@ impl Places {
         Ok(Self { user: user_config_dir()?, shared: PathBuf::new(), pending: BTreeMap::new() })
     }
 
-    /// What applies before a project is known: only the user's settings and the overrides of this run.
-    pub fn user_config(set: &[String]) -> Result<Config> {
-        let mut config = typed(with_overrides(user_sources(&Self::of_user()?)?, set)?)?;
+    /// A list that selects no projects on this device must not fall back to the current directory.
+    fn render_projects(config: &mut Config) -> Result<bool> {
+        let listed = config.projects.iter().any(|path| !path.is_empty());
+        let mut engine = None;
+        for path in &mut config.projects {
+            if path.contains("{{") || path.contains("{%") {
+                let engine = engine
+                    .get_or_insert_with(|| crate::template::Engine::new(&crate::project::device_names(), &config.env));
+                *path = engine.render(path, None, None).context("in projects")?;
+            }
+        }
         config.projects.retain(|path| !path.is_empty());
-        Ok(config)
+        Ok(listed)
+    }
+
+    /// What applies before a project is known: only the user's settings and the overrides of this run.
+    pub fn user_config(set: &[String]) -> Result<(Config, bool)> {
+        let mut config = typed(with_overrides(user_sources(&Self::of_user()?)?, set)?)?;
+        let listed = Self::render_projects(&mut config)?;
+        Ok((config, listed))
     }
 
     /// The `projects` in the user's files, which are all that a service sees.
     pub fn listed_projects() -> Result<Vec<String>> {
-        Ok(typed(user_sources(&Self::of_user()?)?.build()?)?.projects)
+        let mut config = typed(user_sources(&Self::of_user()?)?.build()?)?;
+        Self::render_projects(&mut config)?;
+        Ok(config.projects)
     }
 
     /// Adds to `projects` in the user's file that sets it, or in `config.toml`.

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
+use etcetera::BaseStrategy as _;
 
 use crate::config::{LayerName, user_config_dir};
 use crate::files::{self, Content};
@@ -15,6 +16,31 @@ use crate::plan::CONFIG;
 
 /// What a template can call the project.
 type Names = BTreeMap<&'static str, String>;
+
+pub(crate) fn device_names() -> Names {
+    let mut names =
+        BTreeMap::from([("os", std::env::consts::OS.to_owned()), ("arch", std::env::consts::ARCH.to_owned())]);
+    if let Ok(hostname) = hostname::get()
+        && let Some(name) = hostname.to_str().filter(|name| !name.is_empty())
+    {
+        names.insert("hostname", name.to_owned());
+    }
+    if let Ok(dirs) = etcetera::base_strategy::choose_native_strategy() {
+        for (key, path) in [
+            ("home", Some(dirs.home_dir().to_owned())),
+            ("config_dir", Some(dirs.config_dir())),
+            ("data_dir", Some(dirs.data_dir())),
+            ("cache_dir", Some(dirs.cache_dir())),
+            ("state_dir", dirs.state_dir()),
+            ("runtime_dir", dirs.runtime_dir()),
+        ] {
+            if let Some(path) = path.as_deref().and_then(|path| path.components().as_path().to_str()) {
+                names.insert(key, path.to_owned());
+            }
+        }
+    }
+    names
+}
 
 /// Environment variable carrying lock paths already held by an outer folay process.
 pub const LOCKED_REPOS_ENV: &str = "FOLAY_LOCKED_REPOS";
@@ -376,10 +402,10 @@ impl Project {
     /// `host` and `owner` are missing without an `origin`.
     fn names_of(&self, config: Config, branch: Option<String>) -> Result<Names> {
         let folder = self.root.file_name().context("the project folder has no name")?;
-        let mut names = BTreeMap::from([
-            ("os", std::env::consts::OS.to_owned()),
-            ("project", folder.to_string_lossy().into_owned()),
-        ]);
+        let mut names = device_names();
+        names.insert("root", self.root.to_string_lossy().into_owned());
+        names.insert("folder", folder.to_string_lossy().into_owned());
+        names.insert("project", folder.to_string_lossy().into_owned());
         if let Some(branch) = branch {
             names.insert("branch", branch);
         }

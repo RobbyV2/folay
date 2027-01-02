@@ -17,6 +17,7 @@ mod files;
 mod git;
 mod hide;
 mod hooks;
+mod links;
 mod path;
 mod place;
 mod plan;
@@ -93,7 +94,8 @@ fn work(cli: &Cli, command: &Overlay) -> Result<ExitCode> {
     let mut code = ExitCode::SUCCESS;
     match command {
         Overlay::Status { paths, verbose, json } => {
-            let selected = relative(&session, cli, paths)?;
+            let selected =
+                paths.iter().map(|path| session.path(&cli.folder, path, true)).collect::<Result<Vec<_>>>()?;
             let status = session.status(&selected)?;
             let text = if *json {
                 serde_json::to_string(&status)? + "\n"
@@ -126,13 +128,13 @@ fn work(cli: &Cli, command: &Overlay) -> Result<ExitCode> {
             code = ExitCode::from(status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1));
         }
         Overlay::Path { path } => {
-            let rel = session.path(&cli.folder, path)?;
+            let rel = session.path(&cli.folder, path, true)?;
             let file = session.working_path(&rel)?;
             writeln!(std::io::stdout(), "{}", file.display())?;
             return Ok(code);
         }
         Overlay::Get { path, layer, json } => {
-            let rel = session.path(&cli.folder, path)?;
+            let rel = session.path(&cli.folder, path, true)?;
             let layer = layer.as_deref().map(LayerName::parse).transpose()?;
             let bytes = env::get_path_bytes(&session, &rel, layer.as_ref())?;
             let mut out = std::io::stdout();
@@ -174,7 +176,7 @@ fn names(layers: &[String]) -> Result<Vec<LayerName>> {
 }
 
 fn relative(session: &Session, cli: &Cli, paths: &[PathBuf]) -> Result<Vec<RelPath>> {
-    paths.iter().map(|path| session.path(&cli.folder, path)).collect()
+    paths.iter().map(|path| session.path(&cli.folder, path, false)).collect()
 }
 
 fn show(cli: &Cli, args: &ConfigArgs) -> Result<()> {

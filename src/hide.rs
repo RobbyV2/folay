@@ -54,6 +54,9 @@ pub fn hide(git: &Git, project: &Project, plan: &Plan, state: &mut State) -> Res
     // A branch's .gitignore can expose existing links. Git never runs a clean filter on a symlink.
     let (files, working) = (Files::open(&project.root)?, project.own.join("working"));
     for root in exposed.extract_if(.., |path| is_root(plan, state, path)) {
+        if let Some(text) = state.links.get(root.as_path()) {
+            files.unlink(&root, text)?;
+        }
         if state.roots.contains_key(&root) && files.shows(&root, Link::Symlink, &root.join_to(&working)) {
             files.remove(&root)?;
         }
@@ -105,7 +108,7 @@ fn filter_line(line: &str) -> String {
 }
 
 fn is_root(plan: &Plan, state: &State, path: &RelPath) -> bool {
-    plan.roots.contains_key(path) || state.roots.contains_key(path)
+    plan.roots.contains_key(path) || state.roots.contains_key(path) || plan.aliases.contains(path)
 }
 
 /// Git sees a directory link as one file and refuses to inspect paths through it.
@@ -116,6 +119,7 @@ fn paths<'a>(plan: &'a Plan, state: &'a State) -> impl Iterator<Item = &'a RelPa
         .keys()
         .chain(state.placed.keys())
         .chain(plan.roots.keys())
+        .chain(&plan.aliases)
         .chain(state.roots.keys())
         .filter(move |path| !plan.left.contains(*path) && !plan.parked_path(path) && !is_linked(path))
 }

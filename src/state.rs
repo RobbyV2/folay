@@ -46,6 +46,9 @@ impl fmt::Display for Holder {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Record {
+    /// Only withdraw a link whose text still matches the one we created.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<PathBuf, PathBuf>,
     pub placed: BTreeMap<RelPath, Placed>,
     /// The private working files outlive their symlinks in the project.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
